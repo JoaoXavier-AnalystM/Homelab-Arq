@@ -1,0 +1,384 @@
+#!/usr/bin/python3
+
+import os
+import re
+import sys
+import json
+import stat
+import hashlib
+import fcntl
+
+from pathlib import Path
+from datetime import datetime, timezone
+
+BASE = Path("/opt/commandn1/publications")
+
+
+def digest(content):
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def read_record(directory, request_id):
+
+    if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        raise ValueError("Identificador invalido")
+
+    path = BASE / directory / f"{request_id}.json"
+
+    fd = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    )
+
+    with os.fdopen(fd, "rb") as file:
+
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("Arquivo invalido")
+
+        data = file.read(2097153)
+
+    if len(data) > 2097152:
+        raise ValueError("Registro muito grande")
+
+    record = json.loads(data)
+
+    if record["request_id"] != request_id:
+        raise ValueError("Identificador divergente")
+
+    if not re.fullmatch(
+        r"[a-zA-Z0-9_-]+[.]ya?ml", record["playbook"]
+    ):
+        raise ValueError("Nome de playbook invalido")
+
+    if len(record["content"].encode("utf-8")) > 262144:
+        raise ValueError("Playbook muito grande")
+
+    if digest(record["content"]) != record["sha256"]:
+        raise ValueError("Falha de integridade SHA-256")
+
+    return record
+
+
+def save_record(directory, record, mode=0o640):
+
+    path = BASE / directory / f"{record['request_id']}.json"
+
+    fd = os.open(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        mode
+    )
+
+    with os.fdopen(fd, "w") as file:
+        os.fchmod(file.fileno(), mode)
+        json.dump(record, file, indent=2, ensure_ascii=True)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def display(record):
+
+    metadata = {
+        key: value for key, value in record.items()
+        if key not in ("content", "diff")
+    }
+
+    print(json.dumps(metadata, indent=2, ensure_ascii=True))
+
+    print("\n===== PLAYBOOK =====")
+
+    for line in record["content"].splitlines():
+        print(json.dumps(line, ensure_ascii=True)[1:-1])
+
+
+def list_pending():
+
+    for path in sorted((BASE / "pending").glob("*.json")):
+
+        request_id = path.stem
+
+        if any(
+            (BASE / d / path.name).exists()
+            for d in ("approved", "rejected")
+        ):
+            continue
+
+        try:
+            record = read_record("pending", request_id)
+
+            print(
+                request_id,
+                record["playbook"],
+                record["sha256"]
+            )
+
+        except Exception:
+            print("INVALID RECORD:", repr(request_id))
+
+
+def review(request_id):
+
+    try:
+        record = read_record("review", request_id)
+
+    except FileNotFoundError:
+        record = read_record("pending", request_id)
+
+        record["status"] = "UNDER_REVIEW"
+        record["reviewed_at"] = timestamp()
+
+        save_record("review", record, 0o600)
+
+    display(record)
+
+
+def decide(request_id, expected_hash, approved):
+
+    record = read_record("review", request_id)
+
+    if record["sha256"] != expected_hash:
+        raise ValueError("Hash diferente do conteudo revisado")
+
+    for directory in ("approved", "rejected"):
+        if (BASE / directory / f"{request_id}.json").exists():
+            raise ValueError("Solicitacao ja decidida")
+
+    directory = "approved" if approved else "rejected"
+
+    record["status"] = directory.upper()
+    record["decided_at"] = timestamp()
+    record["decided_by"] = "root"
+    record["published"] = False
+    record["publication_enabled"] = False
+
+    save_record(directory, record)
+
+    os.link(
+        BASE / directory / f"{request_id}.json",
+        BASE / "history" / f"{request_id}.json"
+    )
+
+    print(json.dumps({
+        "request_id": request_id,
+        "status": record["status"],
+        "sha256": record["sha256"],
+        "published": False
+    }, indent=2))
+
+
+def history():
+
+    for path in sorted(
+        (BASE / "history").glob("*.json"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True
+    ):
+
+        record = read_record("history", path.stem)
+
+        print(
+            record["request_id"],
+            record["playbook"],
+            record["status"],
+            record.get("decided_at", "")
+        )
+
+
+
+def publish(request_id, expected_hash, production_hash):
+
+    import tempfile
+    import subprocess
+
+    record = read_record("approved", request_id)
+
+    if record.get("status") != "APPROVED":
+        raise ValueError("Publicacao nao aprovada")
+
+    if record.get("decided_by") != "root":
+        raise ValueError("Aprovacao invalida")
+
+    if record["sha256"] != expected_hash:
+        raise ValueError("Hash aprovado divergente")
+
+    if not re.fullmatch(r"[a-f0-9]{64}", production_hash):
+        raise ValueError("Hash de producao invalido")
+
+    journal = BASE / "published" / f"{request_id}.json"
+
+    if journal.exists():
+        raise ValueError("Publicacao ja iniciada ou concluida")
+
+    production = Path("/opt/ansible/playbooks")
+    target = production / record["playbook"]
+
+    def current_hash():
+
+        fd = os.open(
+            target,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        )
+
+        with os.fdopen(fd, "rb") as file:
+
+            info = os.fstat(file.fileno())
+
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Arquivo de producao invalido")
+
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                raise ValueError("Permissoes de producao invalidas")
+
+            data = file.read(262145)
+
+        if len(data) > 262144:
+            raise ValueError("Arquivo de producao muito grande")
+
+        return hashlib.sha256(data).hexdigest()
+
+    before = current_hash()
+
+    if before != production_hash:
+        raise ValueError("Producao alterada desde a revisao")
+
+    if before == expected_hash:
+        raise ValueError("Versao ja presente em producao")
+
+    backup = BASE / "backups" / request_id
+    backup.mkdir(mode=0o700)
+
+    subprocess.run(
+        [
+            "/usr/bin/cp",
+            "--preserve=all",
+            "--",
+            str(target),
+            str(backup / target.name)
+        ],
+        check=True
+    )
+
+    if hashlib.sha256(
+        (backup / target.name).read_bytes()
+    ).hexdigest() != before:
+        raise ValueError("Backup divergente")
+
+    fd, temporary = tempfile.mkstemp(
+        prefix=".commandn1-",
+        dir=production
+    )
+
+    os.close(fd)
+    temporary = Path(temporary)
+
+    try:
+
+        subprocess.run(
+            [
+                "/usr/bin/cp",
+                "--preserve=all",
+                "--",
+                str(target),
+                str(temporary)
+            ],
+            check=True
+        )
+
+        with temporary.open("wb") as file:
+            file.write(record["content"].encode("utf-8"))
+            file.flush()
+            os.fsync(file.fileno())
+
+        actual_hash = hashlib.sha256(
+            temporary.read_bytes()
+        ).hexdigest()
+
+        if actual_hash != expected_hash:
+            raise ValueError("Snapshot divergente")
+
+        if current_hash() != before:
+            raise ValueError("Producao modificada durante publicacao")
+
+        publication = {
+            "request_id": request_id,
+            "playbook": record["playbook"],
+            "sha256": expected_hash,
+            "previous_sha256": before,
+            "backup": str(backup / target.name),
+            "status": "PUBLISHING",
+            "started_at": timestamp()
+        }
+
+        save_record("published", publication, 0o600)
+
+        os.replace(temporary, target)
+
+        if current_hash() != expected_hash:
+            raise ValueError("Falha de integridade apos publicacao")
+
+        publication["status"] = "PUBLISHED"
+        publication["published_at"] = timestamp()
+
+        journal_tmp = journal.with_suffix(".tmp")
+
+        with journal_tmp.open("x") as file:
+            os.fchmod(file.fileno(), 0o600)
+            json.dump(publication, file, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+
+        os.replace(journal_tmp, journal)
+
+        print(json.dumps(publication, indent=2))
+
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def main():
+
+    if os.geteuid() != 0:
+        raise PermissionError("Acesso exclusivo do root")
+
+    args = sys.argv[1:]
+
+    if args == ["list"]:
+        list_pending()
+
+    elif len(args) == 2 and args[0] == "review":
+        review(args[1])
+
+    elif len(args) == 3 and args[0] in ("approve", "reject"):
+        decide(args[1], args[2], args[0] == "approve")
+
+    elif len(args) == 4 and args[0] == "publish":
+        publish(args[1], args[2], args[3])
+
+    elif args == ["history"]:
+        history()
+
+    else:
+        print("Uso:")
+        print("  commandn1-admin list")
+        print("  commandn1-admin review ID")
+        print("  commandn1-admin approve ID HASH")
+        print("  commandn1-admin reject ID HASH")
+        print("  commandn1-admin publish ID HASH PRODUCTION_HASH")
+        print("  commandn1-admin history")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+
+    try:
+        with open(BASE / ".admin.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            main()
+
+    except Exception as error:
+        print("ERRO:", repr(str(error)), file=sys.stderr)
+        sys.exit(1)
