@@ -38,7 +38,7 @@ def health() -> dict:
 
     return {
         "agent": "CommandN1",
-        "version": "1.4.0",
+        "version": "1.5.0",
         "status": "online",
         "hostname": platform.node(),
         "kernel": platform.release(),
@@ -315,6 +315,220 @@ TOKEN = os.environ["COMMANDN1_TOKEN"]
 
 if len(TOKEN) < 32:
     raise RuntimeError("Token invalido")
+
+
+import subprocess
+import tempfile
+import difflib
+import stat
+import threading
+
+GIT_REPO = Path("/opt/commandn1/git")
+SYNTAX_LOCK = threading.Lock()
+
+CLEAN_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": "/tmp",
+    "LANG": "C.UTF-8",
+    "USER": "commandn1",
+    "LOGNAME": "commandn1",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_TERMINAL_PROMPT": "0"
+}
+
+
+def safe_playbook_read(directory, name):
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+[.]ya?ml", name):
+        raise ValueError("Nome invalido")
+
+    path = directory / name
+
+    fd = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    )
+
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("Arquivo nao autorizado")
+
+        data = file.read(262145)
+
+    if len(data) > 262144:
+        raise ValueError("Arquivo muito grande")
+
+    return data.decode("utf-8")
+
+
+def run_git(args):
+
+    command = [
+        "/usr/bin/git",
+        "-c", "safe.directory=/opt/commandn1/git",
+        "--no-optional-locks",
+        "--no-pager",
+        "-C", str(GIT_REPO)
+    ] + args
+
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        env=CLEAN_ENV,
+        stdin=subprocess.DEVNULL
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr[:4000])
+
+    return result.stdout.strip()
+
+
+@mcp.tool()
+def git_status() -> dict:
+    """Consulta o estado do repositorio Git."""
+
+    output = run_git(["status", "--porcelain"])
+
+    return {
+        "branch": run_git(["branch", "--show-current"]),
+        "commit": run_git(["rev-parse", "--short", "HEAD"]),
+        "clean": not bool(output),
+        "changes": output
+    }
+
+
+@mcp.tool()
+def git_history(limit: int = 10) -> str:
+    """Consulta o historico de commits."""
+
+    limit = max(1, min(limit, 50))
+
+    return run_git([
+        "log",
+        f"-{limit}",
+        "--format=%h | %ad | %s",
+        "--date=short"
+    ])
+
+
+@mcp.tool()
+def playbook_diff(name: str) -> dict:
+    """Compara um playbook em desenvolvimento com producao."""
+
+    development = safe_playbook_read(PLAYBOOKS, name)
+
+    try:
+        production = safe_playbook_read(PRODUCTION, name)
+        exists = True
+    except FileNotFoundError:
+        production = ""
+        exists = False
+
+    diff = "".join(difflib.unified_diff(
+        production.splitlines(keepends=True),
+        development.splitlines(keepends=True),
+        fromfile=f"production/{name}",
+        tofile=f"development/{name}"
+    ))
+
+    return {
+        "playbook": name,
+        "exists_in_production": exists,
+        "identical": exists and production == development,
+        "diff": diff[:65536],
+        "truncated": len(diff) > 65536
+    }
+
+
+@mcp.tool()
+def ansible_syntax_check(name: str) -> dict:
+    """Valida sintaxe Ansible em sandbox sem rede."""
+
+    content = safe_playbook_read(PLAYBOOKS, name)
+
+    if not SYNTAX_LOCK.acquire(blocking=False):
+        return {"error": "Outra validacao em andamento"}
+
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "playbook.yml"
+            snapshot.write_text(content, encoding="utf-8")
+
+            command = [
+                "/usr/bin/prlimit",
+                "--cpu=20",
+                "--fsize=1048576",
+                "--nofile=128",
+                "--core=0",
+                "--",
+                "/usr/bin/bwrap",
+                "--unshare-all",
+                "--unshare-user",
+                "--unshare-net",
+                "--disable-userns",
+                "--die-with-parent",
+                "--new-session",
+                "--ro-bind", "/usr", "/usr",
+                "--symlink", "usr/bin", "/bin",
+                "--symlink", "usr/lib", "/lib",
+                "--symlink", "usr/lib64", "/lib64",
+                "--proc", "/proc",
+                "--dev", "/dev",
+                "--size", "67108864",
+                "--tmpfs", "/tmp",
+                "--dir", "/etc",
+                "--dir", "/work",
+                "--ro-bind", str(snapshot), "/work/playbook.yml",
+                "--clearenv",
+                "--setenv", "PATH", "/usr/bin:/bin",
+                "--setenv", "HOME", "/tmp",
+                "--setenv", "USER", "commandn1",
+                "--setenv", "LOGNAME", "commandn1",
+                "--setenv", "LANG", "C.UTF-8",
+                "--chdir", "/work",
+                "/usr/bin/ansible-playbook",
+                "-i", "localhost,",
+                "--syntax-check",
+                "playbook.yml"
+            ]
+
+            with tempfile.TemporaryFile() as output:
+                try:
+                    result = subprocess.run(
+                        command,
+                        stdout=output,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        timeout=30,
+                        env=CLEAN_ENV
+                    )
+                except subprocess.TimeoutExpired:
+                    return {
+                        "playbook": name,
+                        "syntax_valid": False,
+                        "error": "Timeout de validacao"
+                    }
+
+                output.seek(0)
+                message = output.read(16384).decode(
+                    "utf-8", errors="replace"
+                )
+
+            return {
+                "playbook": name,
+                "syntax_valid": result.returncode == 0,
+                "returncode": result.returncode,
+                "output": message,
+                "sandbox": True
+            }
+
+    finally:
+        SYNTAX_LOCK.release()
+
 
 app = mcp.streamable_http_app()
 
