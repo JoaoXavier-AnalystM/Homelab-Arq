@@ -6,3 +6,4 @@ Histórico reconstruído a partir dos backups originais.
 * **v1.2.0**: Integração com a API do Semaphore.
 * **v1.3.0**: Consulta dos playbooks oficiais do Ansible.
 * **v1.4.0**: Consulta de inventários, hosts e grupos do Ansible.
+* **v1.4.0**: Implementação da camada de autenticação.

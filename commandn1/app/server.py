@@ -3,6 +3,7 @@ from shutil import disk_usage
 import platform
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 BASE = Path("/opt/commandn1")
 PLAYBOOKS = BASE / "playbooks"
@@ -11,6 +12,20 @@ mcp = FastMCP(
     "CommandN1",
     host="127.0.0.1",
     port=8085,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[
+            "127.0.0.1",
+            "127.0.0.1:*",
+            "localhost",
+            "localhost:*",
+            "ansible.tailc8bc81.ts.net",
+            "ansible.tailc8bc81.ts.net:*"
+        ],
+        allowed_origins=[
+            "https://ansible.tailc8bc81.ts.net"
+        ]
+    ),
     stateless_http=True,
     json_response=True
 )
@@ -289,5 +304,39 @@ def inventory_hosts(inventory: str = "production") -> dict:
     }
 
 
+
+import hmac
+import os
+import uvicorn
+
+from starlette.responses import JSONResponse
+
+TOKEN = os.environ["COMMANDN1_TOKEN"]
+
+if len(TOKEN) < 32:
+    raise RuntimeError("Token invalido")
+
+app = mcp.streamable_http_app()
+
+
+from starlette.middleware.base import BaseHTTPMiddleware
+async def authenticate(request, call_next):
+    authorization = request.headers.get("Authorization", "")
+
+    if not hmac.compare_digest(
+        authorization.encode(),
+        f"Bearer {TOKEN}".encode()
+    ):
+        return JSONResponse(
+            {"error": "Unauthorized"},
+            status_code=401,
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    return await call_next(request)
+
+
+app.add_middleware(BaseHTTPMiddleware, dispatch=authenticate)
+
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http")
+    uvicorn.run(app, host="127.0.0.1", port=8085)
