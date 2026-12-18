@@ -1,4 +1,4 @@
-# Homelab-Arq — Infraestrutura, observabilidade e automação
+# Homelab-Arq: Infraestrutura, observabilidade e automação
 
 Projeto de laboratório para centralizar o gerenciamento de infraestrutura híbrida, monitoração, atualização controlada de sistemas, inventário de pacotes e automação operacional.
 
