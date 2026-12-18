@@ -1,0 +1,127 @@
+from pathlib import Path
+from shutil import disk_usage
+import platform
+
+from mcp.server.fastmcp import FastMCP
+
+BASE = Path("/opt/commandn1")
+PLAYBOOKS = BASE / "playbooks"
+
+mcp = FastMCP(
+    "CommandN1",
+    host="127.0.0.1",
+    port=8085,
+    stateless_http=True,
+    json_response=True
+)
+
+
+@mcp.tool()
+def health() -> dict:
+    """Consulta o estado do CommandN1."""
+    disk = disk_usage(BASE)
+
+    return {
+        "agent": "CommandN1",
+        "version": "1.1.0",
+        "status": "online",
+        "hostname": platform.node(),
+        "kernel": platform.release(),
+        "disk_free_gb": round(disk.free / 1024**3, 2)
+    }
+
+
+@mcp.tool()
+def list_playbooks() -> list[str]:
+    """Lista os playbooks disponíveis."""
+    return sorted(
+        str(p.relative_to(PLAYBOOKS))
+        for p in PLAYBOOKS.rglob("*")
+        if p.is_file() and p.suffix in (".yml", ".yaml")
+    )
+
+
+@mcp.tool()
+def read_playbook(name: str) -> str:
+    """Consulta o conteúdo de um playbook."""
+    path = (PLAYBOOKS / name).resolve()
+
+    if not path.is_relative_to(PLAYBOOKS.resolve()):
+        raise ValueError("Caminho não autorizado")
+
+    if path.suffix not in (".yml", ".yaml"):
+        raise ValueError("Formato não autorizado")
+
+    if path.stat().st_size > 262144:
+        raise ValueError("Arquivo muito grande")
+
+    return path.read_text(encoding="utf-8")
+
+
+
+import re
+import yaml
+
+
+@mcp.tool()
+def write_playbook(name: str, content: str,
+                   overwrite: bool = False) -> dict:
+    """Cria ou atualiza um playbook no workspace do CommandN1."""
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+[.]ya?ml", name):
+        raise ValueError("Nome de arquivo invalido")
+
+    if len(content.encode()) > 262144:
+        raise ValueError("Playbook muito grande")
+
+    data = yaml.safe_load(content)
+
+    if not isinstance(data, list) or not data:
+        raise ValueError("Estrutura de playbook invalida")
+
+    path = PLAYBOOKS / name
+
+    if path.is_symlink():
+        raise ValueError("Link simbolico nao autorizado")
+
+    mode = "w" if overwrite else "x"
+
+    with path.open(mode, encoding="utf-8") as file:
+        file.write(content)
+
+    return {
+        "status": "saved",
+        "file": name,
+        "executed": False
+    }
+
+
+@mcp.tool()
+def validate_playbook(name: str) -> dict:
+    """Valida a estrutura YAML sem executar o Ansible."""
+
+    try:
+        data = yaml.safe_load(read_playbook(name))
+
+        valid = (
+            isinstance(data, list)
+            and bool(data)
+            and all(isinstance(play, dict) for play in data)
+        )
+
+        return {
+            "file": name,
+            "yaml_valid": valid,
+            "executed": False
+        }
+
+    except Exception as error:
+        return {
+            "file": name,
+            "yaml_valid": False,
+            "error": str(error)
+        }
+
+
+if __name__ == "__main__":
+    mcp.run(transport="streamable-http")
