@@ -38,7 +38,7 @@ def health() -> dict:
 
     return {
         "agent": "CommandN1",
-        "version": "1.7.0",
+        "version": "1.8.0",
         "status": "online",
         "hostname": platform.node(),
         "kernel": platform.release(),
@@ -964,6 +964,270 @@ def proxmox_guest_details(
         "node": node,
         "vmid": vmid,
         "type": guest_type
+    }
+
+
+
+import base64
+import urllib.parse
+
+
+class PatchMonNoRedirect(urllib.request.HTTPRedirectHandler):
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def patchmon_get(endpoint):
+
+    base_url = os.environ["PATCHMON_URL"].rstrip("/")
+    key = os.environ["PATCHMON_TOKEN_KEY"]
+    secret = os.environ["PATCHMON_TOKEN_SECRET"]
+
+    credentials = base64.b64encode(
+        f"{key}:{secret}".encode()
+    ).decode()
+
+    request = urllib.request.Request(
+        f"{base_url}/{endpoint}",
+        headers={
+            "Authorization": f"Basic {credentials}",
+            "Accept": "application/json"
+        },
+        method="GET"
+    )
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        PatchMonNoRedirect()
+    )
+
+    try:
+        with opener.open(request, timeout=15) as response:
+            raw = response.read(8388609)
+
+            if len(raw) > 8388608:
+                raise RuntimeError("Resposta muito grande")
+
+            return json.loads(raw)
+
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(
+            f"PatchMon API HTTP {error.code}"
+        ) from None
+
+    except urllib.error.URLError:
+        raise RuntimeError(
+            "Falha de comunicacao com PatchMon"
+        ) from None
+
+
+def patchmon_validate_host(host_id):
+
+    if not re.fullmatch(
+        r"[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-"
+        r"[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-"
+        r"[a-fA-F0-9]{12}", host_id
+    ):
+        raise ValueError("UUID do host invalido")
+
+    return host_id
+
+
+def patchmon_fields(data, fields):
+
+    return {
+        key: data[key]
+        for key in fields
+        if key in data
+    }
+
+
+PATCHMON_HOST_FIELDS = (
+    "id", "hostname", "friendly_name",
+    "ip", "host_groups", "os_type",
+    "os_version", "agent_version",
+    "status", "last_update", "needs_reboot",
+    "updates_count", "security_updates_count",
+    "total_packages", "update_state"
+)
+
+
+PATCHMON_PACKAGE_FIELDS = (
+    "id", "name", "current_version",
+    "available_version", "is_security_update",
+    "needs_update", "source"
+)
+
+
+@mcp.tool()
+def patchmon_health() -> dict:
+    """Verifica disponibilidade e autenticacao da API."""
+
+    data = patchmon_get("hosts")
+
+    return {
+        "status": "online",
+        "access": "read-only",
+        "total_hosts": len(data["hosts"])
+    }
+
+
+@mcp.tool()
+def patchmon_hosts() -> list:
+    """Lista hosts monitorados e estatisticas de atualizacao."""
+
+    data = patchmon_get("hosts?include=stats")
+
+    return [
+        patchmon_fields(host, PATCHMON_HOST_FIELDS)
+        for host in data["hosts"]
+    ]
+
+
+@mcp.tool()
+def patchmon_host_details(host_id: str) -> dict:
+    """Consulta detalhes de um host pelo UUID."""
+
+    host_id = patchmon_validate_host(host_id)
+
+    data = patchmon_get(f"hosts/{host_id}/info")
+
+    return patchmon_fields(
+        data, PATCHMON_HOST_FIELDS + ("config_version",)
+    )
+
+
+@mcp.tool()
+def patchmon_host_stats(host_id: str) -> dict:
+    """Consulta estatisticas de pacotes e atualizacoes."""
+
+    host_id = patchmon_validate_host(host_id)
+
+    return patchmon_fields(
+        patchmon_get(f"hosts/{host_id}/stats"),
+        (
+            "host_id", "total_installed_packages",
+            "outdated_packages", "security_updates",
+            "total_repos"
+        )
+    )
+
+
+def patchmon_package_list(host_id, updates_only=False):
+
+    host_id = patchmon_validate_host(host_id)
+
+    endpoint = f"hosts/{host_id}/packages"
+
+    if updates_only:
+        endpoint += "?updates_only=true"
+
+    return patchmon_get(endpoint)["packages"]
+
+
+def patchmon_paginate(packages, limit, offset):
+
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
+
+    selected = packages[offset:offset + limit]
+
+    return {
+        "total": len(packages),
+        "offset": offset,
+        "returned": len(selected),
+        "has_more": offset + len(selected) < len(packages),
+        "packages": [
+            patchmon_fields(pkg, PATCHMON_PACKAGE_FIELDS)
+            for pkg in selected
+        ]
+    }
+
+
+@mcp.tool()
+def patchmon_packages(
+    host_id: str,
+    limit: int = 100,
+    offset: int = 0
+) -> dict:
+    """Lista pacotes instalados com paginacao local."""
+
+    return patchmon_paginate(
+        patchmon_package_list(host_id),
+        limit, offset
+    )
+
+
+@mcp.tool()
+def patchmon_pending_updates(
+    host_id: str,
+    limit: int = 100,
+    offset: int = 0
+) -> dict:
+    """Lista pacotes com atualizacoes disponiveis."""
+
+    return patchmon_paginate(
+        patchmon_package_list(host_id, True),
+        limit, offset
+    )
+
+
+@mcp.tool()
+def patchmon_security_updates(
+    host_id: str,
+    limit: int = 100,
+    offset: int = 0
+) -> dict:
+    """Lista atualizacoes classificadas como seguranca."""
+
+    packages = patchmon_package_list(host_id, True)
+
+    if any("is_security_update" not in pkg for pkg in packages):
+        raise RuntimeError(
+            "API nao retornou classificacao de seguranca"
+        )
+
+    security = [
+        pkg for pkg in packages
+        if pkg["is_security_update"] is True
+    ]
+
+    return patchmon_paginate(security, limit, offset)
+
+
+@mcp.tool()
+def patchmon_update_summary() -> dict:
+    """Consolida atualizacoes e necessidade de reboot."""
+
+    hosts = patchmon_get("hosts?include=stats")["hosts"]
+
+    updates = [
+        host.get("updates_count") for host in hosts
+    ]
+
+    security = [
+        host.get("security_updates_count") for host in hosts
+    ]
+
+    def total_known(values):
+        if any(type(value) is not int for value in values):
+            return None
+        return sum(values)
+
+    return {
+        "total_hosts": len(hosts),
+        "pending_updates": total_known(updates),
+        "security_updates": total_known(security),
+        "hosts_needing_reboot": [
+            host.get("friendly_name") or host.get("hostname")
+            for host in hosts
+            if host.get("needs_reboot") is True
+        ],
+        "hosts": [
+            patchmon_fields(host, PATCHMON_HOST_FIELDS)
+            for host in hosts
+        ]
     }
 
 
