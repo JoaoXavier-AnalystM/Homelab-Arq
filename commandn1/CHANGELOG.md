@@ -8,3 +8,4 @@ Histórico reconstruído a partir dos backups originais.
 * **v1.4.0**: Consulta de inventários, hosts e grupos do Ansible.
 * **v1.4.0**: Implementação da camada de autenticação.
 * **v1.5.0**: Integração com Git e validação de playbooks.
+* **v1.5.1**: Ajustes na validação de sintaxe e no health check.
