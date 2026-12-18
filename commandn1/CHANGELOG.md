@@ -13,3 +13,4 @@ Histórico reconstruído a partir dos backups originais.
 * **v1.7.0**: Integração com a API do Proxmox VE.
 * **v1.8.0**: Integração com PatchMon e gerenciamento de atualizações.
 * **v1.8.0**: Consulta de tarefas, status e logs do Semaphore.
+* **v1.8.0**: Correção na consulta dos logs do Semaphore.

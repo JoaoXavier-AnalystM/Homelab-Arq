@@ -1379,7 +1379,7 @@ def semaphore_task_logs(task_id: int) -> dict:
 
         for line in text.splitlines():
 
-            match = pattern.fullmatch(line.strip())
+            match = pattern.fullmatch(re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line).strip())
 
             if match:
                 values = match.groups()
