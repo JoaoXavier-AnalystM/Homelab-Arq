@@ -31,6 +31,223 @@ mcp = FastMCP(
 )
 
 
+
+@mcp.tool()
+def semaphore_catalog() -> dict:
+    """Lista templates e identifica os recursos associados."""
+
+    base = "project/1"
+
+    templates = semaphore_get(f"{base}/templates")
+    inventories = semaphore_get(f"{base}/inventory")
+    repositories = semaphore_get(f"{base}/repositories")
+
+    try:
+        environments = semaphore_get(f"{base}/environment")
+        environments_available = True
+    except RuntimeError:
+        environments = []
+        environments_available = False
+
+    def names(items):
+        return {
+            str(item["id"]): item.get("name")
+            for item in items
+        }
+
+    inv = names(inventories)
+    repo = names(repositories)
+    env = names(environments)
+
+    return {
+        "project_id": 1,
+        "total_templates": len(templates),
+        "total_inventories": len(inventories),
+        "variable_groups_available": environments_available,
+        "templates": [
+            {
+                "id": t.get("id"),
+                "name": t.get("name"),
+                "playbook": t.get("playbook"),
+                "inventory": inv.get(str(t.get("inventory_id"))),
+                "repository": repo.get(str(t.get("repository_id"))),
+                "variable_group": env.get(str(t.get("environment_id")))
+            }
+            for t in sorted(
+                templates,
+                key=lambda item: str(item.get("name", ""))
+            )
+        ]
+    }
+
+
+def _playbook_snapshot(directory):
+
+    import hashlib
+
+    result = {}
+
+    if directory.is_symlink() or not directory.is_dir():
+        raise RuntimeError("Diretorio indisponivel")
+
+    for path in sorted(directory.iterdir()):
+
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+[.]ya?ml", path.name):
+            continue
+
+        if path.is_symlink():
+            result[path.name] = None
+            continue
+
+        try:
+            fd = os.open(
+                path,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            )
+
+            with os.fdopen(fd, "rb") as stream:
+
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    result[path.name] = None
+                    continue
+
+                content = stream.read(262145)
+
+                result[path.name] = (
+                    hashlib.sha256(content).hexdigest()
+                    if len(content) <= 262144 else None
+                )
+
+        except OSError:
+            result[path.name] = None
+
+    return result
+
+
+@mcp.tool()
+def playbook_sync_status() -> dict:
+    """Compara playbooks sem retornar conteudo ou modificar arquivos."""
+
+    directories = {
+        "workspace": PLAYBOOKS,
+        "production": PRODUCTION,
+        "git": GIT_REPO / "playbooks"
+    }
+
+    snapshots = {}
+
+    for name, directory in directories.items():
+        try:
+            snapshots[name] = _playbook_snapshot(directory)
+        except (OSError, RuntimeError):
+            snapshots[name] = None
+
+    files = sorted({
+        filename
+        for snapshot in snapshots.values()
+        if snapshot is not None
+        for filename in snapshot
+    })
+
+    def compare(origin, filename):
+
+        current = snapshots[origin]
+        production = snapshots["production"]
+
+        if current is None:
+            return "indisponivel"
+
+        if filename not in current:
+            return "ausente"
+
+        if current[filename] is None:
+            return "nao_legivel"
+
+        if origin == "production":
+            return "presente"
+
+        if production is None or not production.get(filename):
+            return "sem_referencia"
+
+        return (
+            "identico"
+            if current[filename] == production[filename]
+            else "diferente"
+        )
+
+    return {
+        "reference": "production",
+        "total_playbooks": len(files),
+        "playbooks": [
+            {
+                "name": filename,
+                **{
+                    origin: compare(origin, filename)
+                    for origin in directories
+                }
+            }
+            for filename in files
+        ]
+    }
+
+
+@mcp.tool()
+def homelab_summary() -> dict:
+    """Consolida Ansible, Semaphore, Proxmox e PatchMon."""
+
+    def collect(callback):
+        try:
+            return {"status": "ok", "data": callback()}
+        except Exception as exc:
+            return {
+                "status": "error",
+                "error_type": type(exc).__name__
+            }
+
+    def ansible_summary():
+        return {
+            name: inventory_hosts(name)["total_hosts"]
+            for name in ALLOWED_INVENTORIES
+        }
+
+    def semaphore_summary():
+        catalog = semaphore_catalog()
+
+        return {
+            "project_id": catalog["project_id"],
+            "total_templates": catalog["total_templates"],
+            "total_inventories": catalog["total_inventories"]
+        }
+
+    def proxmox_summary():
+        return {
+            "node": "pe",
+            "vms": len(proxmox_vms("pe")),
+            "lxc": len(proxmox_lxc("pe"))
+        }
+
+    def patchmon_summary():
+        summary = patchmon_update_summary()
+
+        return {
+            key: summary.get(key)
+            for key in (
+                "total_hosts",
+                "pending_updates",
+                "security_updates",
+                "hosts_needing_reboot"
+            )
+        }
+
+    return {
+        "version": "1.9.0",
+        "ansible": collect(ansible_summary),
+        "semaphore": collect(semaphore_summary),
+        "proxmox": collect(proxmox_summary),
+        "patchmon": collect(patchmon_summary)
+    }
+
+
 @mcp.tool()
 def health() -> dict:
     """Consulta o estado do CommandN1."""
@@ -38,7 +255,7 @@ def health() -> dict:
 
     return {
         "agent": "CommandN1",
-        "version": "1.8.0",
+        "version": "1.9.0",
         "status": "online",
         "hostname": platform.node(),
         "kernel": platform.release(),
@@ -144,21 +361,51 @@ import json
 from urllib.request import Request, urlopen
 
 
-def semaphore_get(endpoint: str):
-    url = os.environ["SEMAPHORE_URL"].rstrip("/")
-    token = os.environ["SEMAPHORE_TOKEN"]
+def semaphore_get(endpoint):
 
-    request = Request(
-        f"{url}/api/{endpoint}",
+    if not re.fullmatch(
+        r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*",
+        endpoint
+    ):
+        raise ValueError("Endpoint invalido")
+
+    request = urllib.request.Request(
+        f"http://127.0.0.1:3000/api/{endpoint}",
         headers={
-            "Authorization": f"Bearer {token}",
+            "Authorization": "Bearer " + os.environ["SEMAPHORE_TOKEN"],
             "Accept": "application/json"
         },
         method="GET"
     )
 
-    with urlopen(request, timeout=15) as response:
-        return json.load(response)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        SemaphoreTaskNoRedirect()
+    )
+
+    try:
+        with opener.open(request, timeout=15) as response:
+            raw = response.read(8388609)
+
+            if len(raw) > 8388608:
+                raise RuntimeError("Resposta excedeu limite de 8 MiB")
+
+            return json.loads(raw)
+
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"Semaphore API HTTP {exc.code}"
+        ) from None
+
+    except (urllib.error.URLError, TimeoutError):
+        raise RuntimeError(
+            "Falha de comunicacao com Semaphore"
+        ) from None
+
+    except ValueError:
+        raise RuntimeError(
+            "Resposta JSON invalida"
+        ) from None
 
 
 @mcp.tool()
@@ -1245,39 +1492,7 @@ class SemaphoreTaskNoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def semaphore_task_get(endpoint):
-
-    request = urllib.request.Request(
-        f"http://127.0.0.1:3000/api/project/1/{endpoint}",
-        headers={
-            "Authorization": "Bearer " + os.environ["SEMAPHORE_TOKEN"],
-            "Accept": "application/json"
-        },
-        method="GET"
-    )
-
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        SemaphoreTaskNoRedirect()
-    )
-
-    try:
-        with opener.open(request, timeout=15) as response:
-            raw = response.read(8388609)
-
-            if len(raw) > 8388608:
-                raise RuntimeError("Resposta excedeu limite de 8 MiB")
-
-            return json.loads(raw)
-
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(
-            f"Semaphore API HTTP {exc.code}"
-        ) from None
-
-    except urllib.error.URLError:
-        raise RuntimeError(
-            "Falha de comunicacao com Semaphore"
-        ) from None
+    return semaphore_get(f"project/1/{endpoint}")
 
 
 def semaphore_valid_task_id(task_id):
