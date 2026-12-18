@@ -23,7 +23,7 @@ def health() -> dict:
 
     return {
         "agent": "CommandN1",
-        "version": "1.3.0",
+        "version": "1.4.0",
         "status": "online",
         "hostname": platform.node(),
         "kernel": platform.release(),
@@ -224,6 +224,69 @@ def read_production_playbook(name: str) -> str:
         raise ValueError("Arquivo muito grande")
 
     return path.read_text(encoding="utf-8")
+
+
+
+import shlex
+
+INVENTORIES = Path("/opt/ansible/inventories")
+ALLOWED_INVENTORIES = ("production", "cloud", "onprem")
+
+
+@mcp.tool()
+def list_ansible_inventories() -> list:
+    """Lista os inventarios locais autorizados."""
+    return list(ALLOWED_INVENTORIES)
+
+
+@mcp.tool()
+def inventory_hosts(inventory: str = "production") -> dict:
+    """Lista hosts e grupos sem retornar senhas ou variaveis."""
+
+    if inventory not in ALLOWED_INVENTORIES:
+        raise ValueError("Inventario nao autorizado")
+
+    path = INVENTORIES / inventory / "hosts.ini"
+
+    if path.is_symlink():
+        raise ValueError("Link simbolico nao autorizado")
+
+    groups = {}
+    group = "ungrouped"
+    mode = "hosts"
+
+    for line in path.read_text().splitlines():
+        line = line.strip()
+
+        if not line or line.startswith(("#", ";")):
+            continue
+
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            group, _, mode = section.partition(":")
+            mode = mode or "hosts"
+            continue
+
+        if mode != "hosts":
+            continue
+
+        parts = shlex.split(line, comments=True)
+
+        if parts:
+            groups.setdefault(group, []).append(parts[0])
+
+    hosts = sorted({
+        host
+        for members in groups.values()
+        for host in members
+    })
+
+    return {
+        "inventory": inventory,
+        "total_hosts": len(hosts),
+        "groups": groups,
+        "hosts": hosts
+    }
 
 
 if __name__ == "__main__":
