@@ -23,7 +23,7 @@ def health() -> dict:
 
     return {
         "agent": "CommandN1",
-        "version": "1.2.0",
+        "version": "1.3.0",
         "status": "online",
         "hostname": platform.node(),
         "kernel": platform.release(),
@@ -191,6 +191,39 @@ def semaphore_repositories(project_id: int = 1) -> list:
             f"project/{project_id}/repositories"
         )
     ]
+
+
+
+PRODUCTION = Path("/opt/ansible/playbooks")
+
+
+@mcp.tool()
+def list_production_playbooks() -> list[str]:
+    """Lista os playbooks oficiais do Ansible."""
+    return sorted(
+        p.name for p in PRODUCTION.iterdir()
+        if p.is_file()
+        and not p.is_symlink()
+        and p.suffix in (".yml", ".yaml")
+    )
+
+
+@mcp.tool()
+def read_production_playbook(name: str) -> str:
+    """Le um playbook oficial, sem permitir alteracoes."""
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+[.]ya?ml", name):
+        raise ValueError("Nome invalido")
+
+    path = PRODUCTION / name
+
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Arquivo nao autorizado")
+
+    if path.stat().st_size > 262144:
+        raise ValueError("Arquivo muito grande")
+
+    return path.read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":

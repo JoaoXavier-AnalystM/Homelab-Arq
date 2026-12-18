@@ -4,3 +4,4 @@ Histórico reconstruído a partir dos backups originais.
 
 * **v1.1.0**: Implementação inicial do agente MCP e gerenciamento de playbooks.
 * **v1.2.0**: Integração com a API do Semaphore.
+* **v1.3.0**: Consulta dos playbooks oficiais do Ansible.
