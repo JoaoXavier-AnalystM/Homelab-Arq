@@ -38,7 +38,7 @@ def health() -> dict:
 
     return {
         "agent": "CommandN1",
-        "version": "1.6.0",
+        "version": "1.7.0",
         "status": "online",
         "hostname": platform.node(),
         "kernel": platform.release(),
@@ -737,6 +737,233 @@ def publication_history(limit: int = 20) -> dict:
     return {
         "total_returned": len(records),
         "records": records
+    }
+
+
+
+import ssl
+import urllib.request
+import urllib.error
+
+
+class ProxmoxNoRedirect(urllib.request.HTTPRedirectHandler):
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def proxmox_get(endpoint):
+
+    base_url = os.environ["PROXMOX_URL"].rstrip("/")
+    token_id = os.environ["PROXMOX_TOKEN_ID"]
+    token_secret = os.environ["PROXMOX_TOKEN_SECRET"]
+
+    context = ssl.create_default_context(
+        cafile=os.environ["PROXMOX_CA"]
+    )
+
+    request = urllib.request.Request(
+        f"{base_url}/{endpoint}",
+        headers={
+            "Authorization": f"PVEAPIToken={token_id}={token_secret}",
+            "Accept": "application/json"
+        },
+        method="GET"
+    )
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=context),
+        ProxmoxNoRedirect()
+    )
+
+    try:
+        with opener.open(request, timeout=15) as response:
+            raw = response.read(4194305)
+
+            if len(raw) > 4194304:
+                raise RuntimeError("Resposta muito grande")
+
+            return json.loads(raw)["data"]
+
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(
+            f"Proxmox API HTTP {error.code}"
+        ) from None
+
+    except urllib.error.URLError:
+        raise RuntimeError(
+            "Falha de comunicacao com Proxmox API"
+        ) from None
+
+
+def proxmox_validate_node(node):
+
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", node):
+        raise ValueError("Node invalido")
+
+    return node
+
+
+def proxmox_fields(data, fields):
+    return {
+        key: data[key]
+        for key in fields
+        if key in data
+    }
+
+
+PROXMOX_GUEST_FIELDS = (
+    "vmid", "name", "node", "type", "status",
+    "cpu", "cpus", "maxcpu",
+    "mem", "maxmem", "disk", "maxdisk",
+    "uptime", "netin", "netout",
+    "diskread", "diskwrite", "template"
+)
+
+
+@mcp.tool()
+def proxmox_health() -> dict:
+    """Consulta disponibilidade e versao do Proxmox."""
+
+    data = proxmox_get("version")
+
+    return {
+        "status": "online",
+        "access": "read-only",
+        **proxmox_fields(
+            data, ("version", "release", "repoid")
+        )
+    }
+
+
+@mcp.tool()
+def proxmox_nodes() -> list:
+    """Lista nodes e utilizacao de recursos."""
+
+    return [
+        proxmox_fields(item, (
+            "node", "status", "cpu", "maxcpu",
+            "mem", "maxmem", "disk", "maxdisk",
+            "uptime", "level"
+        ))
+        for item in proxmox_get("nodes")
+    ]
+
+
+@mcp.tool()
+def proxmox_vms(node: str = "pe") -> list:
+    """Lista maquinas virtuais QEMU."""
+
+    node = proxmox_validate_node(node)
+
+    return [
+        proxmox_fields(item, PROXMOX_GUEST_FIELDS)
+        for item in proxmox_get(f"nodes/{node}/qemu")
+    ]
+
+
+@mcp.tool()
+def proxmox_lxc(node: str = "pe") -> list:
+    """Lista containers LXC."""
+
+    node = proxmox_validate_node(node)
+
+    return [
+        proxmox_fields(item, PROXMOX_GUEST_FIELDS)
+        for item in proxmox_get(f"nodes/{node}/lxc")
+    ]
+
+
+@mcp.tool()
+def proxmox_storage(node: str = "pe") -> list:
+    """Consulta capacidade e disponibilidade dos storages."""
+
+    node = proxmox_validate_node(node)
+    result = []
+
+    for item in proxmox_get(f"nodes/{node}/storage"):
+
+        record = proxmox_fields(item, (
+            "storage", "type", "active",
+            "enabled", "shared", "content",
+            "total", "used", "avail"
+        ))
+
+        total = item.get("total", 0)
+        used = item.get("used", 0)
+
+        if total > 0:
+            record["used_percent"] = round(
+                used / total * 100, 2
+            )
+
+        result.append(record)
+
+    return result
+
+
+@mcp.tool()
+def proxmox_resources(node: str = "pe") -> dict:
+    """Consulta recursos do node e inventario de guests."""
+
+    node = proxmox_validate_node(node)
+
+    status = proxmox_get(f"nodes/{node}/status")
+
+    resources = [
+        proxmox_fields(item, PROXMOX_GUEST_FIELDS)
+        for item in proxmox_get("cluster/resources")
+        if item.get("node") == node
+        and item.get("type") in ("qemu", "lxc")
+    ]
+
+    return {
+        "node": node,
+        "host": proxmox_fields(status, (
+            "cpu", "cpuinfo", "memory", "swap",
+            "rootfs", "uptime", "loadavg",
+            "kversion", "pveversion"
+        )),
+        "total_guests": len(resources),
+        "running": sum(
+            item.get("status") == "running"
+            for item in resources
+        ),
+        "guests": resources
+    }
+
+
+@mcp.tool()
+def proxmox_guest_details(
+    vmid: int,
+    guest_type: str = "lxc",
+    node: str = "pe"
+) -> dict:
+    """Consulta estado e metricas de uma VM ou LXC."""
+
+    node = proxmox_validate_node(node)
+
+    if guest_type not in ("qemu", "lxc"):
+        raise ValueError("Tipo deve ser qemu ou lxc")
+
+    if not 100 <= vmid <= 999999999:
+        raise ValueError("VMID invalido")
+
+    data = proxmox_get(
+        f"nodes/{node}/{guest_type}/{vmid}/status/current"
+    )
+
+    return {
+        **proxmox_fields(
+            data, PROXMOX_GUEST_FIELDS + (
+                "swap", "maxswap", "ha",
+                "qmpstatus", "pid"
+            )
+        ),
+        "node": node,
+        "vmid": vmid,
+        "type": guest_type
     }
 
 

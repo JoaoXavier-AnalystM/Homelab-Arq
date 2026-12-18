@@ -10,3 +10,4 @@ Histórico reconstruído a partir dos backups originais.
 * **v1.5.0**: Integração com Git e validação de playbooks.
 * **v1.5.1**: Ajustes na validação de sintaxe e no health check.
 * **v1.6.0**: Implementação do fluxo de aprovação e publicação de playbooks.
+* **v1.7.0**: Integração com a API do Proxmox VE.
