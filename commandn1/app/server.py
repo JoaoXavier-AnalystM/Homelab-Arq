@@ -1231,6 +1231,179 @@ def patchmon_update_summary() -> dict:
     }
 
 
+
+import re
+import json
+import urllib.request
+import urllib.error
+
+
+class SemaphoreTaskNoRedirect(urllib.request.HTTPRedirectHandler):
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def semaphore_task_get(endpoint):
+
+    request = urllib.request.Request(
+        f"http://127.0.0.1:3000/api/project/1/{endpoint}",
+        headers={
+            "Authorization": "Bearer " + os.environ["SEMAPHORE_TOKEN"],
+            "Accept": "application/json"
+        },
+        method="GET"
+    )
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        SemaphoreTaskNoRedirect()
+    )
+
+    try:
+        with opener.open(request, timeout=15) as response:
+            raw = response.read(8388609)
+
+            if len(raw) > 8388608:
+                raise RuntimeError("Resposta excedeu limite de 8 MiB")
+
+            return json.loads(raw)
+
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(
+            f"Semaphore API HTTP {exc.code}"
+        ) from None
+
+    except urllib.error.URLError:
+        raise RuntimeError(
+            "Falha de comunicacao com Semaphore"
+        ) from None
+
+
+def semaphore_valid_task_id(task_id):
+
+    if type(task_id) is not int or task_id < 1:
+        raise ValueError("Task ID invalido")
+
+    return task_id
+
+
+def semaphore_task_fields(task):
+
+    fields = (
+        "id", "template_id", "status",
+        "created", "start", "end",
+        "user_id", "inventory_id"
+    )
+
+    return {
+        field: task[field]
+        for field in fields
+        if field in task
+    }
+
+
+@mcp.tool()
+def semaphore_task_history(limit: int = 20) -> dict:
+    """Consulta historico recente do projeto Ansible Homelab."""
+
+    limit = max(1, min(limit, 100))
+
+    tasks = semaphore_task_get("tasks/last")
+
+    if not isinstance(tasks, list):
+        raise RuntimeError("Formato inesperado do historico")
+
+    tasks = sorted(
+        tasks,
+        key=lambda task: task.get("id", 0),
+        reverse=True
+    )
+
+    return {
+        "project_id": 1,
+        "returned": min(limit, len(tasks)),
+        "tasks": [
+            semaphore_task_fields(task)
+            for task in tasks[:limit]
+        ]
+    }
+
+
+@mcp.tool()
+def semaphore_task_status(task_id: int) -> dict:
+    """Consulta status de uma tarefa Semaphore."""
+
+    task_id = semaphore_valid_task_id(task_id)
+
+    task = semaphore_task_get(f"tasks/{task_id}")
+
+    if not isinstance(task, dict):
+        raise RuntimeError("Formato inesperado da tarefa")
+
+    return semaphore_task_fields(task)
+
+
+@mcp.tool()
+def semaphore_task_logs(task_id: int) -> dict:
+    """Consulta resumo seguro dos resultados Ansible de uma tarefa."""
+
+    task_id = semaphore_valid_task_id(task_id)
+
+    output = semaphore_task_get(
+        f"tasks/{task_id}/output"
+    )
+
+    if not isinstance(output, list):
+        raise RuntimeError("Formato inesperado dos logs")
+
+    recaps = []
+
+    pattern = re.compile(
+        r"^([a-zA-Z0-9_.-]{1,253})\s*:\s*"
+        r"ok=(\d+)\s+changed=(\d+)\s+"
+        r"unreachable=(\d+)\s+failed=(\d+)\s+"
+        r"skipped=(\d+)\s+rescued=(\d+)\s+"
+        r"ignored=(\d+)$"
+    )
+
+    for item in output:
+
+        if not isinstance(item, dict):
+            continue
+
+        text = item.get("output", "")
+
+        if not isinstance(text, str):
+            continue
+
+        for line in text.splitlines():
+
+            match = pattern.fullmatch(line.strip())
+
+            if match:
+                values = match.groups()
+
+                recaps.append({
+                    "host": values[0],
+                    "ok": int(values[1]),
+                    "changed": int(values[2]),
+                    "unreachable": int(values[3]),
+                    "failed": int(values[4]),
+                    "skipped": int(values[5]),
+                    "rescued": int(values[6]),
+                    "ignored": int(values[7])
+                })
+
+    return {
+        "task_id": task_id,
+        "output_entries": len(output),
+        "recap_found": bool(recaps),
+        "recaps": recaps[-200:],
+        "raw_logs_exposed": False
+    }
+
+
 app = mcp.streamable_http_app()
 
 
