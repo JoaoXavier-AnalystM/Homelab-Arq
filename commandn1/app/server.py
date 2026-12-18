@@ -23,7 +23,7 @@ def health() -> dict:
 
     return {
         "agent": "CommandN1",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "status": "online",
         "hostname": platform.node(),
         "kernel": platform.release(),
@@ -121,6 +121,76 @@ def validate_playbook(name: str) -> dict:
             "yaml_valid": False,
             "error": str(error)
         }
+
+
+
+import os
+import json
+from urllib.request import Request, urlopen
+
+
+def semaphore_get(endpoint: str):
+    url = os.environ["SEMAPHORE_URL"].rstrip("/")
+    token = os.environ["SEMAPHORE_TOKEN"]
+
+    request = Request(
+        f"{url}/api/{endpoint}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json"
+        },
+        method="GET"
+    )
+
+    with urlopen(request, timeout=15) as response:
+        return json.load(response)
+
+
+@mcp.tool()
+def semaphore_projects() -> list:
+    """Lista os projetos do Ansible Semaphore."""
+    return [
+        {k: p.get(k) for k in ("id", "name")}
+        for p in semaphore_get("projects")
+    ]
+
+
+@mcp.tool()
+def semaphore_inventory(project_id: int = 1) -> list:
+    """Lista os inventarios do projeto."""
+    return [
+        {k: i.get(k) for k in ("id", "name", "type")}
+        for i in semaphore_get(
+            f"project/{project_id}/inventory"
+        )
+    ]
+
+
+@mcp.tool()
+def semaphore_templates(project_id: int = 1) -> list:
+    """Lista os templates Ansible do projeto."""
+    return [
+        {k: t.get(k) for k in (
+            "id", "name", "playbook",
+            "inventory_id", "repository_id"
+        )}
+        for t in semaphore_get(
+            f"project/{project_id}/templates"
+        )
+    ]
+
+
+@mcp.tool()
+def semaphore_repositories(project_id: int = 1) -> list:
+    """Lista os repositorios cadastrados."""
+    return [
+        {k: r.get(k) for k in (
+            "id", "name", "git_branch"
+        )}
+        for r in semaphore_get(
+            f"project/{project_id}/repositories"
+        )
+    ]
 
 
 if __name__ == "__main__":
