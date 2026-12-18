@@ -1,0 +1,109 @@
+---
+- name: Deploy PatchMon Agent
+  hosts: all
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+
+  vars:
+    patchmon_url: "https://patchmon-hl.jxops.com.br"
+    patchmon_token_key: "{{ lookup('ansible.builtin.env', 'PATCHMON_TOKEN_KEY') }}"
+    patchmon_token_secret: "{{ lookup('ansible.builtin.env', 'PATCHMON_TOKEN_SECRET') }}"
+
+  tasks:
+    - name: Check existing agent configuration
+      ansible.builtin.command: /usr/local/bin/patchmon-agent config show
+      register: patchmon_config
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Check existing agent connectivity
+      ansible.builtin.command: /usr/local/bin/patchmon-agent ping
+      register: patchmon_ping
+      changed_when: false
+      failed_when: false
+      when:
+        - patchmon_config.rc | default(1) == 0
+        - patchmon_url in patchmon_config.stdout | default('')
+
+    - name: Install or migrate PatchMon agent
+      when: patchmon_ping.rc | default(1) != 0
+      block:
+        - name: Validate enrollment credentials
+          ansible.builtin.assert:
+            that:
+              - patchmon_token_key | length > 0
+              - patchmon_token_secret | length > 0
+            fail_msg: "PatchMon enrollment credentials are missing."
+            quiet: true
+
+        - name: Install dependencies
+          ansible.builtin.package:
+            name:
+              - curl
+              - jq
+            state: present
+
+        - name: Backup existing agent configuration
+          ansible.builtin.shell: |
+            if [ -f /etc/patchmon/config.yml ] || \
+               [ -f /etc/patchmon/credentials.yml ]; then
+              backup=$(mktemp -d /root/patchmon-backup.XXXXXX)
+              for file in config.yml credentials.yml; do
+                if [ -f "/etc/patchmon/$file" ]; then
+                  cp -a "/etc/patchmon/$file" "$backup/"
+                fi
+              done
+              echo "Backup created"
+            fi
+          register: patchmon_backup
+          changed_when: "'Backup created' in patchmon_backup.stdout"
+
+        - name: Create temporary enrollment script
+          ansible.builtin.tempfile:
+            state: file
+            suffix: ".sh"
+          register: patchmon_script
+
+        - name: Download official enrollment script
+          ansible.builtin.get_url:
+            url: "{{ patchmon_url }}/api/v1/auto-enrollment/script?type=direct-host&token_key={{ patchmon_token_key | urlencode }}&token_secret={{ patchmon_token_secret | urlencode }}"
+            dest: "{{ patchmon_script.path }}"
+            mode: "0700"
+            validate_certs: true
+            force: true
+          no_log: true
+
+        - name: Execute enrollment
+          ansible.builtin.command:
+            argv:
+              - /bin/bash
+              - "{{ patchmon_script.path }}"
+          environment:
+            PATCHMON_URL: "{{ patchmon_url }}"
+            FRIENDLY_NAME: "{{ inventory_hostname }}"
+            FORCE_NEW_HOST: "false"
+            FORCE_INSTALL: "false"
+            DEBUG: "false"
+          no_log: true
+
+      always:
+        - name: Remove temporary enrollment script
+          ansible.builtin.file:
+            path: "{{ patchmon_script.path }}"
+            state: absent
+          when: patchmon_script.path is defined
+
+    - name: Validate agent service
+      ansible.builtin.command: systemctl is-active patchmon-agent
+      changed_when: false
+
+    - name: Validate server connectivity
+      ansible.builtin.command: /usr/local/bin/patchmon-agent ping
+      register: patchmon_validation
+      changed_when: false
+      retries: 3
+      delay: 5
+      until: patchmon_validation.rc == 0

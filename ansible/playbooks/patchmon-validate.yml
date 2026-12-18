@@ -1,0 +1,66 @@
+---
+- name: Validar agentes PatchMon
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    patchmon_expected_server: "https://patchmon-hl.jxops.com.br"
+
+  tasks:
+
+    - name: Validar serviço PatchMon
+      ansible.builtin.command: systemctl is-active patchmon-agent
+      changed_when: false
+
+    - name: Validar inicialização automática
+      ansible.builtin.command: systemctl is-enabled patchmon-agent
+      changed_when: false
+
+    - name: Consultar configuração do agente
+      ansible.builtin.command: patchmon-agent config show
+      register: patchmon_info
+      changed_when: false
+      no_log: true
+
+    - name: Validar comunicação com o servidor
+      ansible.builtin.command: patchmon-agent ping
+      changed_when: false
+      no_log: true
+
+    - name: Validar OpenSCAP
+      ansible.builtin.command: oscap --version
+      register: openscap_info
+      changed_when: false
+
+    - name: Consultar configuração local
+      ansible.builtin.slurp:
+        src: /etc/patchmon/config.yml
+      register: patchmon_config_raw
+      no_log: true
+
+    - name: Interpretar configuração
+      ansible.builtin.set_fact:
+        patchmon_config: "{{ patchmon_config_raw.content | b64decode | from_yaml }}"
+      no_log: true
+
+    - name: Validar servidor e Compliance
+      ansible.builtin.assert:
+        that:
+          - patchmon_config.patchmon_server == patchmon_expected_server
+          - patchmon_config.integrations.compliance.enabled | bool
+          - patchmon_config.integrations.compliance.openscap_enabled | bool
+          - patchmon_config.integrations.compliance.scan_interval | int == 1440
+        fail_msg: "Configuração PatchMon fora do padrão."
+
+    - name: Exibir resumo da validação
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "{{ patchmon_info.stdout_lines | select('search', 'Agent Version:') | first | default('Versão não identificada') | trim }}"
+          - "Servidor: {{ patchmon_config.patchmon_server }}"
+          - "Comunicação: OK"
+          - "Docker: {{ patchmon_config.integrations.docker | default(false) }}"
+          - "Compliance: Enabled"
+          - "Intervalo: 24 horas"
+          - "{{ openscap_info.stdout_lines[0] }}"

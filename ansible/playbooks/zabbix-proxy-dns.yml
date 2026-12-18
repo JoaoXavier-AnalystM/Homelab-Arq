@@ -1,0 +1,19 @@
+- name: Configurar resolucao dos proxies Zabbix 
+  hosts: all 
+  become: yes 
+ 
+  vars: 
+    zabbix_proxies: 
+      - { ip: "192.168.1.25", name: "zbx-proxy-01" } 
+      - { ip: "192.168.1.26", name: "zbx-proxy-02" } 
+      - { ip: "192.168.1.27", name: "zbx-proxy-03" } 
+ 
+  tasks: 
+ 
+    - name: Adicionar proxies Zabbix no /etc/hosts 
+      lineinfile: 
+        path: /etc/hosts 
+        regexp: "^{{ item.ip | regex_escape }}\\s+{{ item.name }}$" 
+        line: "{{ item.ip }} {{ item.name }}" 
+        state: present 
+      loop: "{{ zabbix_proxies }}"

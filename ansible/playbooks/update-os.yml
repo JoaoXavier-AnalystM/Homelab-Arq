@@ -1,0 +1,812 @@
+---
+# Development only; existing Semaphore os_update_* variables retained.
+# OCI Tools: 100.112.232.125
+- name: Auditar sistema, atualizar pacotes autorizados ou ajustar timezone
+  hosts: all
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+
+  vars:
+    os_update_mode: validate
+    os_update_verbose: false
+    os_update_timezone: America/Sao_Paulo
+    os_update_cache_valid_time: 3600
+    os_update_autoremove: false
+    os_update_reboot: false
+    os_update_essential_packages:
+      - apt
+      - apt-utils
+      - ca-certificates
+      - curl
+      - openssh-client
+      - python3
+      - python3-apt
+      - sudo
+      - tzdata
+    os_update_authorized_critical_packages: []
+    os_update_critical_authorization: ""
+    os_update_max_simulations: 128
+    os_update_simulation_timeout: 60
+
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    LC_ALL: C
+    NEEDRESTART_MODE: l
+
+  pre_tasks:
+    - name: Restringir aos dezessete hosts autorizados
+      ansible.builtin.assert:
+        that:
+          - inventory_hostname in ['ansible', 'clickhouse', 'cloudflared', 'debian', 'dev-tools-ia', 'docker', 'grafana-prom', 'haproxy', 'patchmon', 'pgsql-01', 'pgsql-02', 'proxmox', 'zabbix', 'zbx-proxy-01', 'zbx-proxy-02', 'zbx-proxy-03', 'oci-tools']
+          - inventory_hostname != 'oci-tools' or (ansible_host | default('')) == '100.112.232.125'
+        fail_msg: Escopo ou endereco OCI Tools divergente; nao alterar inventario automaticamente.
+
+    - name: Validar controles sem permitir reboot ou autoremove
+      ansible.builtin.assert:
+        that:
+          - os_update_mode in ['validate', 'packages', 'timezone']
+          - os_update_timezone == 'America/Sao_Paulo'
+          - not (os_update_autoremove | bool)
+          - not (os_update_reboot | bool)
+          - os_update_cache_valid_time | int >= 0
+          - os_update_max_simulations | int >= 4
+          - os_update_max_simulations | int <= 512
+          - os_update_simulation_timeout | int >= 1
+          - os_update_simulation_timeout | int <= 300
+          - os_update_authorized_critical_packages is sequence
+          - os_update_authorized_critical_packages is not string
+          - os_update_authorized_critical_packages | length == 0 or os_update_critical_authorization | trim | length > 0
+        fail_msg: Escolha modo explicito; autorizacao critica exige lista exata e referencia administrativa.
+
+    - name: Coletar fatos sem instalar dependencias
+      ansible.builtin.setup:
+
+    - name: Exigir Debian ou Ubuntu
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution in ['Debian', 'Ubuntu']
+          - ansible_os_family == 'Debian'
+
+  tasks:
+    - name: Identificar LXC e iniciar controles independentes
+      ansible.builtin.set_fact:
+        os_update_is_lxc: "{{ ansible_virtualization_type | default('') == 'lxc' or inventory_hostname in (groups['lxc'] | default([])) }}"
+        os_update_critical_pattern: '^(postgresql.*|libpq.*|patroni.*|clickhouse.*|zabbix-server.*|zabbix-proxy.*|zabbix-sql-scripts|docker.*|containerd.*|runc|moby.*|proxmox.*|pve.*|libpve.*|qemu.*|lxc.*|lxd.*|liblxc.*|corosync.*|ceph.*|libceph.*|librados.*|librbd.*|zfs.*|libzfs.*|libzpool.*|spl.*|linux-.*|grub.*|shim.*|systemd.*|libsystemd.*|udev.*|libudev.*|libc6.*|apt|apt-utils|dpkg.*|openssh-server)(:.*)?$'
+        os_update_zabbix_pattern: '^zabbix-agent2($|[-:])'
+        os_update_updated_packages: []
+        os_update_remaining_pending: []
+        os_update_plan:
+          selected: []
+          deferred: []
+          dependency_links: []
+          protected_conflicts: []
+          simulations: 0
+          final:
+            safe: true
+            empty: true
+
+    - name: Ler servicos existentes sem habilitar NTP
+      ansible.builtin.service_facts:
+
+    - name: Registrar servicos NTP existentes
+      ansible.builtin.set_fact:
+        os_update_ntp_services: "{{ ansible_facts.services | dict2items | selectattr('key', 'search', '(?i)(chrony|timesyncd|ntp|openntpd)') | list }}"
+
+    - name: Consultar sincronizacao em VM ou host fisico
+      ansible.builtin.command:
+        argv: [timedatectl, show, --property=NTP, --property=NTPSynchronized]
+      register: os_update_ntp_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not (os_update_is_lxc | bool)
+
+    - name: Registrar timezone sem alterar relogio
+      ansible.builtin.command:
+        argv: [date, "+%Y-%m-%dT%H:%M:%S%z %Z"]
+      register: os_update_time_before
+      changed_when: false
+      check_mode: false
+
+    - name: Capturar pins APT antes de qualquer alteracao
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, json, pathlib
+            paths = [pathlib.Path('/etc/apt/preferences')]
+            directory = pathlib.Path('/etc/apt/preferences.d')
+            if directory.exists():
+                paths += sorted(directory.iterdir())
+            print(json.dumps({str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                              for p in paths if p.is_file()}, sort_keys=True))
+      register: os_update_pins_before
+      changed_when: false
+      check_mode: false
+
+    - name: Consultar pacotes e versoes instaladas
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, subprocess
+            text = subprocess.check_output(
+                ['dpkg-query', '-W',
+                 '-f=${binary:Package}\t${Version}\t${db:Status-Status}\n'],
+                text=True)
+            packages = {}
+            for line in text.splitlines():
+                name, version, status = line.split('\t')
+                if status == 'installed':
+                    packages[name] = version
+            print(json.dumps(packages, sort_keys=True))
+      register: os_update_installed_raw
+      no_log: "{{ not (os_update_verbose | bool) }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Indexar somente pacotes instalados
+      ansible.builtin.set_fact:
+        os_update_installed: "{{ os_update_installed_raw.stdout | from_json }}"
+
+    - name: Consultar holds existentes
+      ansible.builtin.command:
+        argv: [apt-mark, showhold]
+      register: os_update_holds
+      changed_when: false
+      check_mode: false
+
+    - name: Examinar idade do cache APT
+      ansible.builtin.stat:
+        path: /var/lib/apt/lists
+      register: os_update_lists
+      changed_when: false
+
+    - name: Atualizar somente indices no modo packages
+      ansible.builtin.command:
+        argv: [apt-get, update]
+      when:
+        - os_update_mode == 'packages'
+        - not ansible_check_mode
+        - not os_update_lists.stat.exists or ((ansible_date_time.epoch | int) - (os_update_lists.stat.mtime | default(0) | int)) >= (os_update_cache_valid_time | int)
+      changed_when: true
+
+    - name: Consultar atualizacoes pendentes no cache disponivel
+      ansible.builtin.command:
+        argv: [apt, list, --upgradable]
+      register: os_update_pending_raw
+      no_log: "{{ not (os_update_verbose | bool) }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Iniciar candidatos e classificar pacotes protegidos instalados
+      ansible.builtin.set_fact:
+        os_update_pending_specs: []
+        os_update_critical_installed: "{{ os_update_installed.keys() | select('match', os_update_critical_pattern) | list }}"
+        os_update_zabbix_installed: "{{ os_update_installed.keys() | select('match', os_update_zabbix_pattern) | list }}"
+
+    - name: Extrair candidatos em lote sem logs individuais por pacote
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, sys
+            data = json.load(sys.stdin)
+            specs = []
+            for line in data['lines']:
+                fields = line.split()
+                if len(fields) < 3 or '/' not in fields[0]:
+                    continue
+                name = fields[0].split('/', 1)[0]
+                qualified = name + ':' + fields[2]
+                if qualified in data['installed']:
+                    name = qualified
+                specs.append(name + '=' + fields[1])
+            print(json.dumps(sorted(set(specs))))
+        stdin: "{{ {'lines': os_update_pending_raw.stdout_lines, 'installed': os_update_installed} | to_json }}"
+      register: os_update_candidates_raw
+      changed_when: false
+      check_mode: false
+      no_log: "{{ not (os_update_verbose | bool) }}"
+
+    - name: Ler candidatos extraidos em lote
+      ansible.builtin.set_fact:
+        os_update_pending_specs: "{{ os_update_candidates_raw.stdout | from_json }}"
+      no_log: "{{ not (os_update_verbose | bool) }}"
+
+    - name: Calcular protecoes em etapa separada
+      ansible.builtin.set_fact:
+        os_update_protected: "{{ ((os_update_critical_installed | difference(os_update_authorized_critical_packages)) + os_update_zabbix_installed + os_update_holds.stdout_lines) | unique | list }}"
+        os_update_requested_names: "{{ (os_update_pending_specs | map('split', '=') | map('first') | list) + (os_update_essential_packages | intersect(os_update_installed.keys() | list)) }}"
+
+    - name: Proteger tambem nomes sem qualificador de arquitetura
+      ansible.builtin.set_fact:
+        os_update_protected_bases: "{{ os_update_protected | map('split', ':') | map('first') | unique | list }}"
+
+    - name: Selecionar somente alvos instalados e nao protegidos
+      ansible.builtin.set_fact:
+        os_update_targets: "{{ os_update_requested_names | intersect(os_update_installed.keys() | list) | difference(os_update_protected) | unique | list }}"
+
+    - name: Selecionar especificacoes exatas em lote preservando protecoes
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, sys
+            data = json.load(sys.stdin)
+            targets = set(data['targets'])
+            protected = set(data['protected_bases'])
+            selected = [spec for spec in data['pending']
+                        if spec.split('=', 1)[0] in targets
+                        and spec.split('=', 1)[0].split(':', 1)[0]
+                        not in protected]
+            print(json.dumps(sorted(set(selected))))
+        stdin: "{{ {'pending': os_update_pending_specs, 'targets': os_update_targets, 'protected_bases': os_update_protected_bases} | to_json }}"
+      register: os_update_targets_raw
+      changed_when: false
+      check_mode: false
+      no_log: "{{ not (os_update_verbose | bool) }}"
+
+    - name: Ler selecao inicial em lote
+      ansible.builtin.set_fact:
+        os_update_target_specs: "{{ os_update_targets_raw.stdout | from_json }}"
+      no_log: "{{ not (os_update_verbose | bool) }}"
+
+    - name: Exibir plano antes de qualquer transacao
+      when: os_update_verbose | bool
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          mode: "{{ os_update_mode }}"
+          pending: "{{ os_update_pending_specs }}"
+          protected: "{{ os_update_protected }}"
+          selected: "{{ os_update_target_specs }}"
+          critical_authorization: "{{ os_update_critical_authorization }}"
+          ntp_services: "{{ os_update_ntp_services }}"
+          clock_source: "{{ 'hypervisor; nenhuma alteracao NTP no LXC' if os_update_is_lxc | bool else 'servico NTP existente; nenhuma instalacao ou substituicao' }}"
+          synchronization: "{{ os_update_ntp_state.stdout | default('indisponivel ou nao aplicavel') }}"
+          timezone_before: "{{ os_update_time_before.stdout }}"
+
+    - name: Planejar selecao segura com simulacoes limitadas e diagnostico nominal
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, os, re, subprocess, sys
+
+            data = json.load(sys.stdin)
+            requested = sorted(set(data['requested']))
+            protected = set(data['protected_bases'])
+            authorized = set(data['authorized_critical'])
+            critical = re.compile(data['critical_pattern'])
+            zabbix = re.compile(data['zabbix_pattern'])
+            installed = data['installed']
+            maximum = int(data['maximum'])
+            timeout = int(data['timeout'])
+            if not 4 <= maximum <= 512 or not 1 <= timeout <= 300:
+                raise ValueError('Invalid simulation limits')
+            env = dict(os.environ, LC_ALL='C', DEBIAN_FRONTEND='noninteractive')
+            common = ['apt-get', '--only-upgrade', '--no-remove',
+                      '--no-install-recommends',
+                      '-o', 'Dpkg::Options::=--force-confdef',
+                      '-o', 'Dpkg::Options::=--force-confold']
+            history, deferred, links = [], [], []
+            cache, cache_hits = {}, 0
+            verbose = bool(data['verbose'])
+            conflict_names = set()
+            operation = re.compile(r'^(Inst|Conf|Remv)\s+(\S+)(?:\s|$)')
+            version = re.compile(r'\((\S+)')
+
+            def base(name):
+                return name.split(':', 1)[0]
+
+            def authorized_change(name):
+                if name in authorized:
+                    return True
+                aliases = [key for key in installed if base(key) == base(name)]
+                return (':' not in name and len(aliases) == 1
+                        and aliases[0] in authorized)
+
+            def blocked(name):
+                return (base(name) in protected or bool(zabbix.match(name))
+                        or (bool(critical.match(name))
+                            and not authorized_change(name)))
+
+            def empty_result():
+                return {'safe': True, 'empty': True, 'returncode': 0,
+                        'operations': [], 'protected_packages': [],
+                        'removals': [], 'issues': [], 'solver_output': ''}
+
+            def simulate(specs, stage, fresh=False):
+                global cache_hits
+                if not specs:
+                    return empty_result()
+                key = tuple(sorted(set(specs)))
+                specs = list(key)
+                if not fresh and key in cache:
+                    cache_hits += 1
+                    return cache[key]
+                if len(history) >= maximum:
+                    raise RuntimeError('Simulation budget exceeded')
+                issues, operations = [], []
+                try:
+                    proc = subprocess.run(
+                        common[:1] + ['-s'] + common[1:] + ['install'] + specs,
+                        text=True, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, timeout=timeout, env=env)
+                    code, out, err = proc.returncode, proc.stdout, proc.stderr
+                except subprocess.TimeoutExpired as exc:
+                    code, out, err = 124, exc.stdout or '', exc.stderr or ''
+                    if isinstance(out, bytes):
+                        out = out.decode(errors='replace')
+                    if isinstance(err, bytes):
+                        err = err.decode(errors='replace')
+                    issues.append('simulation_timeout')
+                except OSError as exc:
+                    code, out, err = 127, '', str(exc)
+                    issues.append('simulation_process_error')
+                if code != 0:
+                    issues.append('solver_returncode_' + str(code))
+                if re.search(r'(?m)^E:', out + '\n' + err):
+                    issues.append('solver_error')
+                if re.search(r'(?i)will be DOWNGRADED', out):
+                    issues.append('downgrade')
+                for line in out.splitlines():
+                    if not re.match(r'^(Inst|Conf|Remv)(?:\s|$)', line):
+                        continue
+                    match = operation.match(line)
+                    if not match:
+                        issues.append('unparsed_operation:' + line[:200])
+                        continue
+                    action, name = match.groups()
+                    tail = line[match.end():]
+                    candidate = version.search(tail)
+                    new_version = candidate.group(1) if candidate else None
+                    if action in ('Inst', 'Conf') and not new_version:
+                        issues.append('missing_version:' + name)
+                    operations.append({'action': action, 'package': name,
+                                       'version': new_version})
+                touched = sorted({item['package'] for item in operations})
+                conflicts = [name for name in touched if blocked(name)]
+                removals = sorted({item['package'] for item in operations
+                                   if item['action'] == 'Remv'})
+                if conflicts:
+                    issues.append('protected_changes')
+                if removals:
+                    issues.append('removals')
+                for spec in specs:
+                    name, expected = spec.split('=', 1)
+                    if name not in installed:
+                        issues.append('target_not_installed:' + name)
+                    matching = [item for item in operations
+                                if item['action'] in ('Inst', 'Conf')
+                                and (item['package'] == name
+                                     or (':' not in item['package']
+                                         and base(item['package']) == base(name)))]
+                    if installed.get(name) != expected and not matching:
+                        issues.append('requested_version_not_planned:' + name)
+                    if any(item['version'] != expected for item in matching):
+                        issues.append('requested_version_mismatch:' + name)
+                result = {
+                    'safe': not issues, 'empty': False, 'returncode': code,
+                    'operations': operations, 'protected_packages': conflicts,
+                    'removals': removals, 'issues': sorted(set(issues)),
+                    'solver_output': (out + '\n' + err)[-6000:] if code else '',
+                    'stdout': out if verbose else '',
+                    'stderr': err if verbose else ''}
+                conflict_names.update(conflicts)
+                history.append({'number': len(history) + 1, 'stage': stage,
+                                'requested': list(specs), **result})
+                cache[key] = result
+                return result
+
+            def postpone(spec, reason, evidence=None, context=None):
+                evidence = evidence or empty_result()
+                record = {
+                    'requested_update': spec, 'reason': reason,
+                    'protected_packages': evidence['protected_packages'],
+                    'removals': evidence['removals'],
+                    'issues': evidence['issues'],
+                    'with_selected': list(context or [])}
+                deferred.append(record)
+                if evidence['protected_packages'] or evidence['removals']:
+                    links.append(record.copy())
+
+            selected = []
+            initial = simulate(requested, 'initial_joint')
+            if initial['safe']:
+                selected = list(requested)
+            else:
+                # Every accepted group is tested WITH the current selection.
+                # No inference that unions of separately safe groups are safe.
+                # The exact failed initial set is reused from the local cache.
+                pending_groups = [requested] if requested else []
+                while pending_groups:
+                    group = pending_groups.pop()
+                    trial_specs = selected + group
+                    key = tuple(sorted(set(trial_specs)))
+                    # Reserve one real APT call for mandatory final verification.
+                    if key not in cache and len(history) >= maximum - 1:
+                        for spec in group:
+                            postpone(spec, 'simulation_limit')
+                        continue
+                    result = simulate(trial_specs, 'group_joint')
+                    if result['safe']:
+                        selected.extend(group)
+                    elif len(group) == 1:
+                        postpone(group[0], 'joint_transaction_conflict',
+                                 result, selected)
+                    else:
+                        middle = len(group) // 2
+                        pending_groups.append(group[middle:])
+                        pending_groups.append(group[:middle])
+            # Never serve final verification from cache.
+            final = simulate(selected, 'final_joint', fresh=True)
+            print(json.dumps({
+                'initial_selection': requested, 'selected': selected,
+                'deferred': deferred, 'dependency_links': links,
+                'protected_conflicts': sorted(conflict_names),
+                'simulations': len(history), 'maximum': maximum,
+                'cache_hits': cache_hits,
+                'timeout_seconds': timeout, 'history': history if verbose else [],
+                'final': final,
+                'status': ('no_safe_updates' if not selected else
+                           'safe' if final['safe'] else 'blocked_final')
+            }, sort_keys=True))
+        stdin: >-
+          {{ {'requested': os_update_target_specs,
+              'protected_bases': os_update_protected_bases,
+              'authorized_critical': os_update_authorized_critical_packages,
+              'critical_pattern': os_update_critical_pattern,
+              'zabbix_pattern': os_update_zabbix_pattern,
+              'installed': os_update_installed,
+              'maximum': os_update_max_simulations | int,
+              'verbose': os_update_verbose | bool,
+              'timeout': os_update_simulation_timeout | int} | to_json }}
+      register: os_update_planner_raw
+      no_log: "{{ not (os_update_verbose | bool) }}"
+      changed_when: false
+      check_mode: false
+      when: os_update_mode == 'packages'
+
+    - name: Ler plano sem referencias entre variaveis do mesmo set_fact
+      ansible.builtin.set_fact:
+        os_update_plan: "{{ os_update_planner_raw.stdout | from_json }}"
+      no_log: "{{ not (os_update_verbose | bool) }}"
+      when: os_update_mode == 'packages'
+
+    - name: Apresentar conflitos nominais e atualizacoes adiadas
+      ansible.builtin.debug:
+        msg:
+          protected_packages_involved: "{{ os_update_plan.protected_conflicts }}"
+          requested_updates_and_conflicting_dependencies: "{{ os_update_plan.dependency_links }}"
+          deferred: "{{ os_update_plan.deferred }}"
+          safe_selection: "{{ os_update_plan.selected }}"
+          final_simulation: "{{ os_update_plan.final }}"
+          simulation_attempts: "{{ os_update_plan.simulations }}"
+          simulation_limit: "{{ os_update_max_simulations }}"
+          selection_strategy: "Grupos divididos em conflitos; cache da selecao exata; prova conjunta final nova. Conservadora, sem garantia de conjunto maximo."
+          simulation_diagnostics: "{{ os_update_plan.history | default([]) }}"
+      when:
+        - os_update_mode == 'packages'
+        - os_update_verbose | bool
+
+    - name: Bloquear instalacao se simulacao conjunta final nao for segura
+      ansible.builtin.assert:
+        that:
+          - os_update_plan.final.safe | bool
+          - os_update_plan.final.returncode | default(0) | int == 0
+          - os_update_plan.final.protected_packages | default([]) | length == 0
+          - os_update_plan.final.removals | default([]) | length == 0
+          - os_update_plan.final.issues | default([]) | length == 0
+          - os_update_plan.simulations | int <= os_update_max_simulations | int
+        fail_msg: Simulacao final insegura; nenhuma instalacao permitida. Detalhes somente com os_update_verbose=true.
+      when: os_update_mode == 'packages'
+
+    - name: Informar selecao vazia como resultado valido
+      ansible.builtin.debug:
+        msg: Nenhuma atualizacao segura disponivel nesta execucao; nenhum pacote sera instalado ou removido.
+      when:
+        - os_update_mode == 'packages'
+        - os_update_plan.selected | length == 0
+        - os_update_verbose | bool
+
+    - name: Exigir estado dpkg consistente antes da transacao
+      ansible.builtin.command:
+        argv: [dpkg, --audit]
+      register: os_update_dpkg_audit
+      changed_when: false
+      check_mode: false
+      when:
+        - os_update_mode == 'packages'
+        - os_update_plan.selected | length > 0
+
+    - name: Bloquear configuracao pendente fora do plano
+      ansible.builtin.assert:
+        that:
+          - os_update_dpkg_audit.stdout | default('') | trim | length == 0
+          - os_update_dpkg_audit.stderr | default('') | trim | length == 0
+        fail_msg: Estado dpkg inconsistente; corrigir separadamente antes de atualizar.
+      when:
+        - os_update_mode == 'packages'
+        - os_update_plan.selected | length > 0
+
+    - name: Revalidar pins imediatamente antes da instalacao
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, json, pathlib
+            paths = [pathlib.Path('/etc/apt/preferences')]
+            directory = pathlib.Path('/etc/apt/preferences.d')
+            if directory.exists():
+                paths += sorted(directory.iterdir())
+            print(json.dumps({str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                              for p in paths if p.is_file()}, sort_keys=True))
+      register: os_update_pins_preapply
+      changed_when: false
+      check_mode: false
+      when:
+        - os_update_mode == 'packages'
+        - os_update_plan.selected | length > 0
+
+    - name: Revalidar estado instalado antes da transacao
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, subprocess
+            text = subprocess.check_output(
+                ['dpkg-query', '-W',
+                 '-f=${binary:Package}\t${Version}\t${db:Status-Status}\n'],
+                text=True)
+            packages = {}
+            for line in text.splitlines():
+                name, version, status = line.split('\t')
+                if status == 'installed':
+                    packages[name] = version
+            print(json.dumps(packages, sort_keys=True))
+      register: os_update_installed_preapply
+      no_log: "{{ not (os_update_verbose | bool) }}"
+      changed_when: false
+      check_mode: false
+      when:
+        - os_update_mode == 'packages'
+        - os_update_plan.selected | length > 0
+
+    - name: Revalidar holds imediatamente antes da instalacao
+      ansible.builtin.command:
+        argv: [apt-mark, showhold]
+      register: os_update_holds_preapply
+      changed_when: false
+      check_mode: false
+      when:
+        - os_update_mode == 'packages'
+        - os_update_plan.selected | length > 0
+
+    - name: Bloquear plano se estado do host mudou durante as simulacoes
+      ansible.builtin.assert:
+        that:
+          - os_update_pins_preapply.stdout == os_update_pins_before.stdout
+          - os_update_holds_preapply.stdout_lines | sort == os_update_holds.stdout_lines | sort
+          - (os_update_installed_preapply.stdout | from_json) == os_update_installed
+        fail_msg: Estado APT/dpkg, holds ou pins mudou; nao instalar com plano desatualizado.
+      when:
+        - os_update_mode == 'packages'
+        - os_update_plan.selected | length > 0
+
+    - name: Aplicar somente transacao auditada
+      ansible.builtin.command:
+        argv: "{{ ['apt-get', '-y', '--only-upgrade', '--no-remove', '--no-install-recommends', '-o', 'Dpkg::Options::=--force-confdef', '-o', 'Dpkg::Options::=--force-confold', 'install'] + os_update_plan.selected }}"
+      register: os_update_transaction
+      changed_when: true
+      when:
+        - os_update_mode == 'packages'
+        - os_update_plan.selected | length > 0
+        - not ansible_check_mode
+
+    - name: Verificar zoneinfo existente antes do ajuste local
+      ansible.builtin.stat:
+        path: /usr/share/zoneinfo/America/Sao_Paulo
+      register: os_update_zoneinfo
+      when: os_update_mode == 'timezone'
+
+    - name: Exigir tzdata preexistente sem instalar pacotes
+      ansible.builtin.assert:
+        that: os_update_zoneinfo.stat.exists
+        fail_msg: Zoneinfo ausente; instalar tzdata em procedimento separado autorizado.
+      when: os_update_mode == 'timezone'
+
+    - name: Ajustar somente timezone local inclusive em LXC
+      ansible.builtin.file:
+        src: /usr/share/zoneinfo/America/Sao_Paulo
+        dest: /etc/localtime
+        state: link
+        force: true
+      when: os_update_mode == 'timezone'
+
+    - name: Registrar timezone local sem configurar NTP
+      ansible.builtin.copy:
+        dest: /etc/timezone
+        content: "America/Sao_Paulo\n"
+        owner: root
+        group: root
+        mode: "0644"
+      when: os_update_mode == 'timezone'
+
+    - name: Ler versoes finais instaladas
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, subprocess
+            text = subprocess.check_output(
+                ['dpkg-query', '-W',
+                 '-f=${binary:Package}\t${Version}\t${db:Status-Status}\n'],
+                text=True)
+            packages = {}
+            for line in text.splitlines():
+                name, version, status = line.split('\t')
+                if status == 'installed':
+                    packages[name] = version
+            print(json.dumps(packages, sort_keys=True))
+      register: os_update_final_raw
+      no_log: "{{ not (os_update_verbose | bool) }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Indexar versoes finais
+      ansible.builtin.set_fact:
+        os_update_final: "{{ os_update_final_raw.stdout | from_json }}"
+
+    - name: Classificar resultado em lote sem saida por pacote
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, sys
+            data = json.load(sys.stdin)
+            before, after = data['before'], data['after']
+            updated = [{'package': key,
+                        'before': before.get(key, 'not-installed'),
+                        'after': value}
+                       for key, value in sorted(after.items())
+                       if before.get(key, 'not-installed') != value]
+            pending = [spec for spec in data['pending']
+                       if after.get(spec.split('=', 1)[0], '')
+                       != spec.split('=', 1)[1]]
+            drift = {key: {'before': before[key], 'after': after.get(key)}
+                     for key in data['protected']
+                     if key in before and after.get(key) != before[key]}
+            print(json.dumps({'updated': updated, 'pending': pending,
+                              'protected_drift': drift}, sort_keys=True))
+        stdin: "{{ {'before': os_update_installed, 'after': os_update_final, 'pending': os_update_pending_specs, 'protected': os_update_protected} | to_json }}"
+      register: os_update_result_raw
+      changed_when: false
+      check_mode: false
+      no_log: "{{ not (os_update_verbose | bool) }}"
+
+    - name: Ler classificacao final sem dependencia entre facts irmaos
+      ansible.builtin.set_fact:
+        os_update_updated_packages: "{{ (os_update_result_raw.stdout | from_json).updated }}"
+        os_update_remaining_pending: "{{ (os_update_result_raw.stdout | from_json).pending }}"
+        os_update_protected_drift: "{{ (os_update_result_raw.stdout | from_json).protected_drift }}"
+      no_log: "{{ not (os_update_verbose | bool) }}"
+
+    - name: Ler holds finais sem alterar selecoes dpkg
+      ansible.builtin.command:
+        argv: [apt-mark, showhold]
+      register: os_update_holds_after
+      changed_when: false
+      check_mode: false
+
+    - name: Garantir preservacao dos holds
+      ansible.builtin.assert:
+        that: os_update_holds.stdout_lines | sort == os_update_holds_after.stdout_lines | sort
+        fail_msg: Holds divergiram; interromper rollout e investigar.
+
+    - name: Conferir todas as versoes protegidas em uma unica verificacao
+      ansible.builtin.assert:
+        that: os_update_protected_drift | length == 0
+        fail_msg: "Pacotes protegidos divergiram: {{ os_update_protected_drift.keys() | list }}; interromper rollout."
+
+    - name: Capturar pins APT finais
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, json, pathlib
+            paths = [pathlib.Path('/etc/apt/preferences')]
+            directory = pathlib.Path('/etc/apt/preferences.d')
+            if directory.exists():
+                paths += sorted(directory.iterdir())
+            print(json.dumps({str(p): hashlib.sha256(p.read_bytes()).hexdigest()
+                              for p in paths if p.is_file()}, sort_keys=True))
+      register: os_update_pins_after
+      changed_when: false
+      check_mode: false
+
+    - name: Garantir preservacao integral dos pins APT
+      ansible.builtin.assert:
+        that: os_update_pins_before.stdout == os_update_pins_after.stdout
+        fail_msg: Pins APT foram alterados; interromper rollout.
+
+    - name: Verificar necessidade de reboot sem reiniciar
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: os_update_reboot_required
+      changed_when: false
+
+    - name: Apresentar resultado detalhado por host
+      when: os_update_verbose | bool
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          mode: "{{ os_update_mode }}"
+          pending_from_initial_cache: "{{ os_update_pending_specs }}"
+          protected: "{{ os_update_protected }}"
+          updated: "{{ os_update_updated_packages }}"
+          pending: "{{ os_update_remaining_pending }}"
+          deferred_by_dependency: "{{ os_update_plan.dependency_links }}"
+          deferred_all_reasons: "{{ os_update_plan.deferred }}"
+          protected_packages_involved: "{{ os_update_plan.protected_conflicts }}"
+          safe_selection: "{{ os_update_plan.selected }}"
+          simulation_attempts: "{{ os_update_plan.simulations }}"
+          holds_preserved: true
+          reboot_required: "{{ os_update_reboot_required.stat.exists }}"
+          reboot_detection: "Indicador /var/run/reboot-required; ausencia nao prova ausencia de necessidade."
+          reboot_executed: false
+          pins_preserved: true
+          ntp_changed: false
+          lxc_clock_managed_by_hypervisor: "{{ os_update_is_lxc }}"
+
+    - name: Consultar timezone efetivo para resumo final
+      ansible.builtin.command:
+        argv: [date, "+%Y-%m-%dT%H:%M:%S%z %Z"]
+      register: os_update_time_after
+      changed_when: false
+      check_mode: false
+
+    - name: Consultar origem local do timezone sem alterar arquivos
+      ansible.builtin.command:
+        argv: [readlink, -f, /etc/localtime]
+      register: os_update_timezone_source
+      changed_when: false
+      check_mode: false
+
+    - name: Apresentar resumo por host
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          mode: "{{ os_update_mode }}"
+          updated: "{{ os_update_updated_packages | length }}"
+          protected: "{{ os_update_protected_bases | length }}"
+          deferred_by_dependency: "{{ os_update_plan.dependency_links | length }}"
+          deferred_by_limit: "{{ os_update_plan.deferred | selectattr('reason', 'equalto', 'simulation_limit') | list | length }}"
+          deferred_total: "{{ os_update_plan.deferred | length }}"
+          pending: "{{ os_update_remaining_pending | length }}"
+          timezone_target: "{{ os_update_timezone }}"
+          timezone_source: "{{ os_update_timezone_source.stdout }}"
+          local_time: "{{ os_update_time_after.stdout }}"
+          clock_source: "{{ 'hypervisor' if os_update_is_lxc | bool else 'existing NTP services' }}"
+          ntp_services: "{{ os_update_ntp_services | map(attribute='key') | list }}"
+          ntp_synchronization: "{{ os_update_ntp_state.stdout | default('managed by hypervisor or unavailable', true) }}"
+          reboot_required: "{{ os_update_reboot_required.stat.exists }}"
+          reboot_executed: false
+          holds_preserved: true
+          pins_preserved: true
+          simulations: "{{ os_update_plan.simulations }}"
+          simulation_cache_hits: "{{ os_update_plan.cache_hits | default(0) }}"
+          package_selection_status: "{{ os_update_plan.status | default('not_requested') }}"

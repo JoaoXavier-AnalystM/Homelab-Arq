@@ -1,0 +1,797 @@
+---
+- name: Fixar Zabbix Agent 2 8.0.0 com rollout controlado
+  hosts: all
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  max_fail_percentage: 0
+  vars:
+    zabbix_agent_version: "8.0.0"
+    zabbix_agent_mode: validate
+    zabbix_agent_package: zabbix-agent2
+    zabbix_proxies_default:
+      - { ip: "192.168.1.25", name: "zbx-proxy-01" }
+      - { ip: "192.168.1.26", name: "zbx-proxy-02" }
+      - { ip: "192.168.1.27", name: "zbx-proxy-03" }
+    zabbix_server_effective: "{{ zabbix_server_override | default(zabbix_proxies_effective | map(attribute='name') | join(',')) }}"
+    zabbix_server_active_effective: "{{ zabbix_server_active_override | default(zabbix_proxies_effective | map(attribute='name') | join(';')) }}"
+    zabbix_proxies_effective: "{{ zabbix_proxies | default(zabbix_proxies_default) }}"
+    zabbix_repo_key_url: "https://repo.zabbix.com/zabbix-official-repo.key"
+    zabbix_repo_keyring: /etc/apt/keyrings/zabbix.asc
+    zabbix_repo_base: "https://repo.zabbix.com/zabbix/8.0/stable"
+    zabbix_conf: /etc/zabbix/zabbix_agent2.conf
+    zabbix_pin_file: /etc/apt/preferences.d/zabbix-agent2-8.0.0
+    zabbix_allow_downgrade: false
+    zabbix_agent_base_requirements: [gnupg, ca-certificates]
+    zabbix_builtin_database_plugins: [mysql, mariadb, redis, oracle]
+    zabbix_external_database_plugins:
+      postgresql: postgresql
+      mongodb: mongodb
+      mssql: mssql
+    zabbix_builtin_plugin_requirements:
+      mysql: []
+      mariadb: []
+      redis: []
+      oracle: []
+
+  pre_tasks:
+    - name: Validar modo e exigir overrides nos hosts Cloud
+      ansible.builtin.assert:
+        that:
+          - zabbix_agent_mode in ['validate', 'apply']
+          - zabbix_agent_mode != 'apply' or (ansible_run_tags | sort == ['all'] and ansible_skip_tags | length == 0)
+          - (zabbix_monitoring_profile | default('proxy')) in ['proxy', 'server']
+          - inventory_hostname != 'zabbix' or (zabbix_monitoring_profile | default('proxy')) == 'server'
+          - (zabbix_monitoring_profile | default('proxy')) == 'server' or zabbix_proxies_effective | length > 0
+          - (zabbix_monitoring_profile | default('proxy')) != 'server' or (inventory_hostname == 'zabbix' and zabbix_proxies_effective | length == 0 and zabbix_server_override is defined and zabbix_server_active_override is defined and zabbix_server_active_override == '' and zabbix_hostname_override is defined and not (zabbix_manage_proxy_dns | default(true) | bool))
+          - inventory_hostname not in ['dev-tools-ia', 'oci-tools'] or (zabbix_proxies is defined and zabbix_server_override is defined and zabbix_server_active_override is defined and zabbix_hostname_override is defined and not (zabbix_manage_proxy_dns | default(true) | bool))
+        fail_msg: Modo invalido, apply parcial por tags ou overrides Cloud ausentes. Nenhuma alteracao autorizada.
+      tags: [always]
+
+    - name: Auditar agente e conectividade sem modificar o host
+      when: zabbix_agent_mode == 'validate'
+      tags: [always, validate]
+      block:
+        - name: Consultar versao
+          ansible.builtin.command:
+            argv: ["zabbix_agent2", "-V"]
+          register: zabbix_audit_version
+          changed_when: false
+          check_mode: false
+
+        - name: Validar sintaxe da configuracao instalada
+          ansible.builtin.command:
+            argv: ["zabbix_agent2", "-T", "-c", "{{ zabbix_conf }}"]
+          register: zabbix_audit_config
+          changed_when: false
+          check_mode: false
+
+        - name: Consultar estado do servico
+          ansible.builtin.command:
+            argv: ["systemctl", "is-active", "zabbix-agent2"]
+          changed_when: false
+          check_mode: false
+
+        - name: Consultar habilitacao do servico
+          ansible.builtin.command:
+            argv: ["systemctl", "is-enabled", "zabbix-agent2"]
+          changed_when: false
+          check_mode: false
+
+        - name: Consultar porta de escuta
+          ansible.builtin.command:
+            argv: ["ss", "-H", "-lnt", "sport = :10050"]
+          register: zabbix_audit_socket
+          changed_when: false
+          check_mode: false
+
+        - name: Ler apenas parametros de comunicacao nao secretos
+          ansible.builtin.command:
+            argv:
+              - python3
+              - -c
+              - |
+                import json, re, sys
+                from pathlib import Path
+                result = {key: [] for key in ("Server", "ServerActive", "Hostname", "HostnameItem")}
+                for line in Path(sys.argv[1]).read_text().splitlines():
+                    m = re.match(r"^\s*(Server|ServerActive|Hostname|HostnameItem)\s*=\s*(.*)$", line)
+                    if m:
+                        result[m.group(1)].append(m.group(2))
+                print(json.dumps(result))
+              - "{{ zabbix_conf }}"
+          register: zabbix_audit_communication_raw
+          changed_when: false
+          check_mode: false
+
+        - name: Interpretar parametros de comunicacao
+          ansible.builtin.set_fact:
+            zabbix_audit_communication: "{{ zabbix_audit_communication_raw.stdout | from_json }}"
+
+        - name: Resolver proxy configurado
+          ansible.builtin.command:
+            argv: ["getent", "ahostsv4", "{{ item.name }}"]
+          loop: "{{ zabbix_proxies_effective }}"
+          register: zabbix_audit_dns
+          changed_when: false
+          check_mode: false
+
+        - name: Confirmar endereco esperado de cada proxy
+          ansible.builtin.assert:
+            that:
+              - item.stdout is search('(?m)^' ~ (item.item.ip | regex_escape) ~ '\\s')
+          loop: "{{ zabbix_audit_dns.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Testar porta TCP dos proxies
+          ansible.builtin.wait_for:
+            host: "{{ item.ip }}"
+            port: 10051
+            state: started
+            connect_timeout: 3
+            timeout: 5
+          loop: "{{ zabbix_proxies_effective }}"
+          check_mode: false
+
+        - name: Exibir resumo de auditoria
+          ansible.builtin.debug:
+            msg:
+              host: "{{ inventory_hostname }}"
+              mode: validate
+              version: "{{ zabbix_audit_version.stdout_lines | first }}"
+              config: "{{ zabbix_audit_communication }}"
+              expected_server: "{{ zabbix_server_effective }}"
+              expected_active: "{{ zabbix_server_active_effective }}"
+              server_matches_expected: "{{ zabbix_audit_communication.Server == [zabbix_server_effective] }}"
+              active_matches_expected: "{{ (zabbix_audit_communication.ServerActive == [zabbix_server_active_effective] or (zabbix_server_active_effective == '' and zabbix_audit_communication.ServerActive == [])) }}"
+              service: active
+              port_10050: "{{ zabbix_audit_socket.stdout | length > 0 }}"
+
+        - name: Exigir versao alvo, escuta e overrides explicitos
+          ansible.builtin.assert:
+            that:
+              - zabbix_audit_version.stdout_lines[0] == ('zabbix_agent2 (Zabbix) ' ~ zabbix_agent_version)
+              - zabbix_audit_socket.stdout | length > 0
+              - zabbix_server_override is not defined or zabbix_audit_communication.Server == [zabbix_server_effective]
+              - zabbix_server_active_override is not defined or (zabbix_audit_communication.ServerActive == [zabbix_server_active_effective] or (zabbix_server_active_effective == '' and zabbix_audit_communication.ServerActive == []))
+              - zabbix_hostname_override is not defined or zabbix_audit_communication.Hostname == [zabbix_hostname_override]
+            fail_msg: Divergencia de versao, escuta ou override explicito; revisar sem alterar.
+
+    - name: Preparar repositorios e instalacao somente no modo apply
+      when: zabbix_agent_mode == 'apply'
+      block:
+        - name: Capturar pacotes protegidos antes de qualquer instalacao APT
+          ansible.builtin.package_facts:
+            manager: apt
+          tags: [zabbix, protection, install]
+
+        - name: Registrar versoes dos pacotes protegidos
+          ansible.builtin.set_fact:
+            zabbix_protected_package_names: "{{ ansible_facts.packages.keys() | select('match', '^(postgresql.*|patroni.*|zabbix-server.*|zabbix-proxy.*|zabbix-sql-scripts|clickhouse.*)$') | list }}"
+            zabbix_protected_versions_before: {}
+          tags: [zabbix, protection, install]
+
+        - name: Guardar versoes iniciais protegidas
+          ansible.builtin.set_fact:
+            zabbix_protected_versions_before: "{{ zabbix_protected_versions_before | combine({item: ansible_facts.packages[item][0].version}) }}"
+          loop: "{{ zabbix_protected_package_names }}"
+          tags: [zabbix, protection, install]
+
+        - name: Confirmar Debian ou Ubuntu suportado
+          ansible.builtin.assert:
+            that:
+              - ansible_distribution in ["Debian", "Ubuntu"]
+              - ansible_distribution_release is defined
+            fail_msg: "Distribuicao Debian/Ubuntu ou codename nao suportado."
+          tags: [zabbix, repository, install]
+
+        - name: Testar conectividade individual com proxies antes de alterar agente
+          ansible.builtin.wait_for:
+            host: "{{ item.ip }}"
+            port: 10051
+            connect_timeout: 3
+            timeout: 5
+            state: started
+          loop: "{{ zabbix_proxies_effective }}"
+          register: zabbix_proxy_connectivity
+          ignore_errors: true
+          tags: [zabbix, connectivity, verify]
+
+        - name: Avisar quando proxy estiver indisponivel
+          ansible.builtin.debug:
+            msg: "Aviso: proxy {{ item.item.name }} indisponivel em TCP 10051."
+          loop: "{{ zabbix_proxy_connectivity.results | selectattr('failed', 'defined') | selectattr('failed', 'equalto', true) | list }}"
+          changed_when: false
+          tags: [zabbix, connectivity, verify]
+
+        - name: Exigir ao menos um proxy disponivel
+          ansible.builtin.assert:
+            that:
+              - zabbix_proxy_connectivity.results | selectattr('state', 'defined') | selectattr('state', 'equalto', 'started') | list | length > 0
+            fail_msg: "Nenhum proxy do Proxy Group respondeu em TCP 10051."
+          when: (zabbix_monitoring_profile | default('proxy')) != 'server'
+          tags: [zabbix, connectivity, verify]
+
+        - name: Detectar Agent 2 ja instalado
+          ansible.builtin.package_facts:
+            manager: apt
+          tags: [zabbix, plugins, install]
+
+        - name: Marcar estado de instalacao anterior
+          ansible.builtin.set_fact:
+            zabbix_agent_was_installed: "{{ zabbix_agent_package in ansible_facts.packages }}"
+          tags: [zabbix, install]
+
+        - name: Verificar configuracao e primeiro backup existentes
+          ansible.builtin.stat:
+            path: "{{ zabbix_conf }}"
+          register: zabbix_conf_stat
+          tags: [zabbix, backup, configure]
+
+        - name: Verificar se primeiro backup ja existe
+          ansible.builtin.stat:
+            path: "{{ zabbix_conf }}.pre-8.0.0"
+          register: zabbix_conf_backup_stat
+          tags: [zabbix, backup, configure]
+
+        - name: Criar primeiro backup da configuracao existente sem sobrescrever
+          ansible.builtin.copy:
+            src: "{{ zabbix_conf }}"
+            dest: "{{ zabbix_conf }}.pre-8.0.0"
+            remote_src: true
+            mode: preserve
+            force: false
+          when:
+            - zabbix_conf_stat.stat.exists
+            - not zabbix_conf_backup_stat.stat.exists
+          tags: [zabbix, backup, configure]
+
+        - name: Exigir configuracao somente para Agent 2 ja instalado
+          ansible.builtin.assert:
+            that:
+              - zabbix_conf_stat.stat.exists or not zabbix_agent_was_installed
+            fail_msg: "Agent 2 instalado sem configuracao; abortando para evitar perda de dados."
+          tags: [zabbix, backup, configure]
+
+        - name: Criar diretorio privado para backup desta execucao
+          ansible.builtin.tempfile:
+            state: directory
+            path: /var/backups
+            prefix: zabbix-agent2-run-
+          register: zabbix_run_backup
+          when: zabbix_conf_stat.stat.exists
+          tags: [zabbix, backup, configure]
+
+        - name: Proteger diretorio do backup por execucao
+          ansible.builtin.file:
+            path: "{{ zabbix_run_backup.path }}"
+            owner: root
+            group: root
+            mode: "0700"
+          when: zabbix_conf_stat.stat.exists
+          tags: [zabbix, backup, configure]
+
+        - name: Capturar configuracao imediatamente anterior a execucao
+          ansible.builtin.command:
+            argv: ["cp", "-a", "--", "{{ zabbix_conf }}", "{{ zabbix_run_backup.path }}/zabbix_agent2.conf"]
+          when: zabbix_conf_stat.stat.exists
+          tags: [zabbix, backup, configure]
+
+        - name: Criar diretorio keyrings APT
+          ansible.builtin.file:
+            path: /etc/apt/keyrings
+            state: directory
+            mode: "0755"
+          tags: [zabbix, repository]
+
+        - name: Obter chave oficial Zabbix
+          ansible.builtin.get_url:
+            url: "{{ zabbix_repo_key_url }}"
+            dest: "{{ zabbix_repo_keyring }}"
+            mode: "0644"
+          tags: [zabbix, repository]
+
+        - name: Consultar arquivos APT DEB822 e .list
+          ansible.builtin.find:
+            paths: /etc/apt/sources.list.d
+            patterns: ["*.list", "*.sources"]
+            file_type: file
+          register: zabbix_apt_sources
+          tags: [zabbix, repository]
+
+        - name: Verificar sources.list legado
+          ansible.builtin.stat:
+            path: /etc/apt/sources.list
+          register: zabbix_legacy_sources
+          tags: [zabbix, repository]
+
+        - name: Desabilitar entradas antigas do Agent 2 em arquivos .list
+          ansible.builtin.replace:
+            path: "{{ item }}"
+            regexp: '(?m)^(?!\s*#)(?=[^\n]*repo\.zabbix\.com/zabbix/8\.0/(?:stable|release))[^\n]*$'
+            replace: '# disabled by zabbix-agent.yml: \g<0>'
+            backup: true
+          loop: "{{ ((zabbix_apt_sources.files | selectattr('path', 'search', '\\.list$') | map(attribute='path') | list) + (['/etc/apt/sources.list'] if zabbix_legacy_sources.stat.exists else [])) | reject('equalto', '/etc/apt/sources.list.d/zabbix-agent2-8.0.list') | list }}"
+          tags: [zabbix, repository]
+
+        - name: Desabilitar stanzas DEB822 antigas do Agent 2
+          ansible.builtin.replace:
+            path: "{{ item.path }}"
+            regexp: '(?m)^(URIs:\s*https://repo\.zabbix\.com/zabbix/8\.0/(?:stable|release)\s*)$(?!\nEnabled: no(?:\n|$))'
+            replace: '\1\nEnabled: no'
+            backup: true
+          loop: "{{ zabbix_apt_sources.files | selectattr('path', 'search', '\\.sources$') | list }}"
+          tags: [zabbix, repository]
+
+        - name: Verificar arquivo oficial gerenciado anterior
+          ansible.builtin.stat:
+            path: /etc/apt/sources.list.d/zabbix-agent2-8.0.list
+          register: zabbix_managed_source_stat
+          tags: [zabbix, repository]
+
+        - name: Migrar entrada gerenciada de release para stable
+          ansible.builtin.replace:
+            path: /etc/apt/sources.list.d/zabbix-agent2-8.0.list
+            regexp: 'https://repo\.zabbix\.com/zabbix/8\.0/release'
+            replace: "{{ zabbix_repo_base }}"
+            backup: true
+          when: zabbix_managed_source_stat.stat.exists
+          tags: [zabbix, repository]
+
+        - name: Garantir uma entrada oficial estavel 8.0
+          ansible.builtin.apt_repository:
+            repo: "deb [signed-by={{ zabbix_repo_keyring }}] {{ zabbix_repo_base }}/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} main"
+            filename: zabbix-agent2-8.0
+            state: present
+            update_cache: true
+          tags: [zabbix, repository]
+
+  tasks:
+    - name: Executar rollout original somente no modo apply
+      when: zabbix_agent_mode == 'apply'
+      block:
+        - name: Inventariar pacotes instalados incluindo plugins
+          ansible.builtin.package_facts:
+            manager: apt
+          tags: [zabbix, plugins, install]
+
+        - name: Inventariar servicos e processos de banco de dados
+          ansible.builtin.service_facts:
+          tags: [zabbix, database, plugins]
+
+        - name: Consultar processos ativos
+          ansible.builtin.command:
+            argv: ["ps", "-eo", "comm="]
+          register: zabbix_db_processes
+          changed_when: false
+          tags: [zabbix, database, plugins]
+
+        - name: Detectar bancos por pacotes, servicos e processos
+          ansible.builtin.set_fact:
+            zabbix_detected_databases: "{{ (['postgresql'] if ((ansible_facts.packages.keys() | select('search', '(?i)postgresql|patroni') | list | length > 0) or (ansible_facts.services.keys() | select('search', '(?i)postgresql|patroni') | list | length > 0) or (zabbix_db_processes.stdout | lower is search('postgres|patroni'))) else []) + (['mongodb'] if ((ansible_facts.packages.keys() | select('search', '(?i)mongodb|mongo-org') | list | length > 0) or (ansible_facts.services.keys() | select('search', '(?i)mongod|mongodb') | list | length > 0) or (zabbix_db_processes.stdout | lower is search('mongod'))) else []) + (['mssql'] if ((ansible_facts.packages.keys() | select('search', '(?i)mssql-server') | list | length > 0) or (ansible_facts.services.keys() | select('search', '(?i)mssql') | list | length > 0) or (zabbix_db_processes.stdout | lower is search('sqlservr'))) else []) + (['mysql'] if ((ansible_facts.packages.keys() | select('search', '(?i)mysql-server|mysql-community-server') | list | length > 0) or (ansible_facts.services.keys() | select('search', '(?i)mysql') | list | length > 0) or (zabbix_db_processes.stdout | lower is search('mysqld'))) else []) + (['mariadb'] if ((ansible_facts.packages.keys() | select('search', '(?i)mariadb-server') | list | length > 0) or (ansible_facts.services.keys() | select('search', '(?i)mariadb') | list | length > 0) or (zabbix_db_processes.stdout | lower is search('mariadbd'))) else []) + (['redis'] if ((ansible_facts.packages.keys() | select('search', '(?i)redis-server') | list | length > 0) or (ansible_facts.services.keys() | select('search', '(?i)redis') | list | length > 0) or (zabbix_db_processes.stdout | lower is search('redis-server'))) else []) + (['oracle'] if ((ansible_facts.packages.keys() | select('search', '(?i)oracle-database|oracle-xe') | list | length > 0) or (ansible_facts.services.keys() | select('search', '(?i)oracle|tnslsnr') | list | length > 0) or (zabbix_db_processes.stdout | lower is search('ora_pmon|tnslsnr'))) else []) }}"
+          tags: [zabbix, database, plugins]
+
+        - name: Mapear bancos detectados para plugins Agent 2
+          ansible.builtin.set_fact:
+            zabbix_database_plugin_map:
+              postgresql: postgresql
+              mongodb: mongodb
+              mssql: mssql
+              mysql: mysql
+              mariadb: mysql
+              redis: redis
+              oracle: oracle
+            zabbix_agent_plugins_effective: "{{ zabbix_agent_plugins | default(zabbix_detected_databases | map('extract', {'postgresql':'postgresql','mongodb':'mongodb','mssql':'mssql','mysql':'mysql','mariadb':'mysql','redis':'redis','oracle':'oracle'}) | list) | unique | list }}"
+          tags: [zabbix, database, plugins]
+
+        - name: Resumir bancos detectados e plugins solicitados
+          ansible.builtin.debug:
+            msg:
+              host: "{{ inventory_hostname }}"
+              databases: "{{ zabbix_detected_databases }}"
+              plugin_overrides: "{{ zabbix_agent_plugins is defined }}"
+              plugins: "{{ zabbix_agent_plugins_effective }}"
+          changed_when: false
+          tags: [zabbix, database, plugins]
+
+        - name: Coletar nomes e versoes dos plugins Agent 2 instalados
+          ansible.builtin.set_fact:
+            zabbix_plugins_before: "{{ ansible_facts.packages | dict2items | selectattr('key', 'match', '^zabbix-agent2-plugin-') | map(attribute='value') | flatten | map(attribute='version') | list }}"
+            zabbix_plugin_names_before: "{{ ansible_facts.packages.keys() | select('match', '^zabbix-agent2-plugin-') | list }}"
+          tags: [zabbix, plugins, install]
+
+        - name: Validar versoes dos plugins instalados
+          ansible.builtin.assert:
+            that:
+              - item.value[0].version is defined
+              - item.value[0].version is not search('(?i)(alpha|beta|rc)')
+            fail_msg: "Plugin {{ item.key }} tem versao ausente ou pre-release."
+          loop: "{{ ansible_facts.packages | dict2items | selectattr('key', 'match', '^zabbix-agent2-plugin-') | list }}"
+          tags: [zabbix, plugins, install]
+
+        - name: Separar plugins integrados e externos obrigatorios
+          ansible.builtin.set_fact:
+            zabbix_agent_plugins_integrated: "{{ zabbix_agent_plugins_effective | intersect(zabbix_builtin_database_plugins) }}"
+            zabbix_agent_plugins_external: "{{ zabbix_agent_plugins_effective | intersect(zabbix_external_database_plugins.keys() | list) }}"
+          tags: [zabbix, database, plugins]
+
+        - name: Calcular requisitos de pacotes dos plugins integrados
+          ansible.builtin.set_fact:
+            zabbix_builtin_plugin_package_requirements: "{{ zabbix_agent_plugins_integrated | map('extract', zabbix_builtin_plugin_requirements) | flatten | unique | list }}"
+          tags: [zabbix, database, plugins]
+
+        - name: Montar candidatos para plugins externos obrigatorios e existentes
+          ansible.builtin.set_fact:
+            zabbix_plugin_candidate_names: "{{ (zabbix_plugin_names_before + (zabbix_agent_plugins_external | map('regex_replace', '^(?!zabbix-agent2-plugin-)', 'zabbix-agent2-plugin-') | list)) | unique | list }}"
+          tags: [zabbix, plugins, install]
+
+        - name: Consultar candidatos oficiais para plugins selecionados
+          ansible.builtin.command:
+            argv: ["apt-cache", "madison", "{{ item }}"]
+          loop: "{{ zabbix_plugin_candidate_names }}"
+          register: zabbix_plugin_madison
+          changed_when: false
+          tags: [zabbix, plugins, install]
+
+        - name: Selecionar versoes 8.0.0 estaveis dos plugins
+          ansible.builtin.set_fact:
+            zabbix_plugin_candidate_versions: "{{ zabbix_plugin_candidate_versions | default({}) | combine({item.item: (item.stdout | regex_findall('(?m)^\\s*' ~ (item.item | regex_escape) ~ '\\s+\\|\\s+([^\\s]+)\\s+\\|\\s+' ~ (zabbix_repo_base | regex_escape) ~ '/') | select('search', '(^|:)' ~ (zabbix_agent_version | regex_escape) ~ '([+~-]|$)') | reject('search', '(?i)(alpha|beta|rc)') | list)}) }}"
+          loop: "{{ zabbix_plugin_madison.results }}"
+          tags: [zabbix, plugins, install]
+
+        - name: Interromper se plugin instalado nao tiver candidato compativel
+          ansible.builtin.assert:
+            that:
+              - zabbix_plugin_candidate_versions[item] | default([]) | length > 0
+            fail_msg: "Plugin instalado {{ item }} sem versao estavel {{ zabbix_agent_version }}."
+          loop: "{{ zabbix_plugin_candidate_names }}"
+          tags: [zabbix, plugins, install]
+
+        - name: Montar especificacoes dos plugins externos compativeis
+          ansible.builtin.set_fact:
+            zabbix_plugin_package_specs: "{{ zabbix_plugin_package_specs | default([]) + [item ~ '=' ~ (zabbix_plugin_candidate_versions[item] | first)] }}"
+          loop: "{{ zabbix_plugin_candidate_names }}"
+          when: zabbix_plugin_candidate_versions[item] | default([]) | length > 0
+          tags: [zabbix, plugins, install]
+
+        - name: Resumir plugins externos selecionados por host
+          ansible.builtin.debug:
+            msg:
+              host: "{{ inventory_hostname }}"
+              databases_detected: "{{ zabbix_detected_databases }}"
+              plugins_selected: "{{ zabbix_plugin_package_specs | default([]) }}"
+          changed_when: false
+          tags: [zabbix, database, plugins]
+
+        - name: Consultar dependencias declaradas do Agent 2
+          ansible.builtin.command:
+            argv: ["apt-cache", "depends", "{{ zabbix_agent_package }}"]
+          register: zabbix_agent_dependencies
+          changed_when: false
+          tags: [zabbix, plugins, install]
+
+        - name: Atualizar cache APT
+          ansible.builtin.apt:
+            update_cache: true
+          tags: [zabbix, repository]
+
+        - name: Consultar candidatos APT oficiais
+          ansible.builtin.command:
+            argv: ["apt-cache", "madison", "{{ zabbix_agent_package }}"]
+          register: zabbix_agent_madison
+          changed_when: false
+          tags: [zabbix, install]
+
+        - name: Filtrar pacote estavel pela versao configurada
+          ansible.builtin.set_fact:
+            zabbix_agent_stable_versions: "{{ zabbix_agent_madison.stdout | regex_findall('(?m)^\\s*zabbix-agent2\\s+\\|\\s+([^\\s]+)\\s+\\|\\s+' ~ (zabbix_repo_base | regex_escape) ~ '/') | select('search', '(^|:)' ~ (zabbix_agent_version | regex_escape) ~ '([+~-]|$)') | reject('search', '(?i)(alpha|beta|rc)') | list }}"
+          tags: [zabbix, install]
+
+        - name: Exigir pacote exato estavel
+          ansible.builtin.assert:
+            that: zabbix_agent_stable_versions | length > 0
+            fail_msg: "Versao APT estavel {{ zabbix_agent_version }} indisponivel neste SO."
+          tags: [zabbix, install]
+
+        - name: Escolher versao Debian completa com epoch e release
+          ansible.builtin.set_fact:
+            zabbix_agent_package_version: "{{ zabbix_agent_stable_versions | first }}"
+          tags: [zabbix, install]
+
+        - name: Capturar estado e versao atual de zabbix-sql-scripts
+          ansible.builtin.set_fact:
+            zabbix_sql_scripts_installed: "{{ 'zabbix-sql-scripts' in ansible_facts.packages }}"
+            zabbix_sql_scripts_version: "{{ ansible_facts.packages['zabbix-sql-scripts'][0].version if 'zabbix-sql-scripts' in ansible_facts.packages else '' }}"
+          tags: [zabbix, install]
+
+        - name: Montar lista APT unica preservando SQL Scripts instalado
+          ansible.builtin.set_fact:
+            zabbix_apt_package_specs: "{{ [zabbix_agent_package ~ '=' ~ zabbix_agent_package_version] + (zabbix_plugin_package_specs | default([])) + (['zabbix-sql-scripts=' ~ zabbix_sql_scripts_version] if zabbix_sql_scripts_installed else []) }}"
+          tags: [zabbix, install, plugins]
+
+        - name: Auditar lista final de pacotes APT
+          ansible.builtin.debug:
+            var: zabbix_apt_package_specs
+          changed_when: false
+          tags: [zabbix, install]
+
+        - name: Simular transacao conjunta APT de Agent 2 e plugins existentes
+          ansible.builtin.command:
+            argv: "{{ ['apt-get', '-s', '--no-install-recommends', 'install'] + zabbix_agent_base_requirements + zabbix_builtin_plugin_package_requirements + zabbix_apt_package_specs }}"
+          register: zabbix_apt_simulation
+          changed_when: false
+          tags: [zabbix, install]
+
+        - name: Bloquear remocoes involuntarias e alteracoes em Server ou Proxy
+          ansible.builtin.assert:
+            that:
+              - zabbix_apt_simulation.stdout is not search('(?m)^Remv ')
+              - zabbix_apt_simulation.stdout is not search('(?im)^(Inst|Conf|Remv)[ \t]+clickhouse[^ \t]*(?:[ \t]|$)')
+              - zabbix_apt_simulation.stdout is not search('(?im)^(Inst|Conf) zabbix-(server|proxy)-[^ ]+')
+              - zabbix_apt_simulation.stdout is not search('(?im)^(Inst|Conf) (zabbix-sql-scripts|postgresql-[^ ]+|patroni|mongodb-[^ ]+|mssql-[^ ]+|mysql-[^ ]+|mariadb-[^ ]+|redis-[^ ]+|oracle-[^ ]+)( |:)')
+            fail_msg: "Simulacao APT removeria pacote ou alteraria Zabbix Server/Proxy."
+          tags: [zabbix, install]
+
+        - name: Consultar versao Agent 2 instalada
+          ansible.builtin.command:
+            argv: ["dpkg-query", "-W", "-f=${Version}", "{{ zabbix_agent_package }}"]
+          register: zabbix_agent_installed
+          failed_when: false
+          changed_when: false
+          tags: [zabbix, install]
+
+        - name: Instalar Agent 2 e plugins existentes na mesma transacao exata
+          ansible.builtin.apt:
+            name: "{{ zabbix_agent_base_requirements + zabbix_builtin_plugin_package_requirements + zabbix_apt_package_specs }}"
+            state: present
+            allow_downgrade: "{{ zabbix_allow_downgrade | bool }}"
+            fail_on_autoremove: true
+            policy_rc_d: 101
+            install_recommends: false
+          notify: Reiniciar Zabbix Agent 2
+          tags: [zabbix, install, plugins]
+
+        - name: Atualizar fatos APT apos transacao para conferir pacotes protegidos
+          ansible.builtin.package_facts:
+            manager: apt
+          tags: [zabbix, verify, install]
+
+        - name: Conferir versoes protegidas apos transacao
+          ansible.builtin.assert:
+            that:
+              - item.key in ansible_facts.packages
+              - ansible_facts.packages[item.key][0].version == item.value
+            fail_msg: "Versao protegida de {{ item.key }} mudou durante instalacao."
+          loop: "{{ zabbix_protected_versions_before | dict2items }}"
+          tags: [zabbix, verify, install]
+
+        - name: Fixar plugins selecionados no APT
+          ansible.builtin.copy:
+            dest: "/etc/apt/preferences.d/{{ item.split('=')[0] }}-8.0.0"
+            mode: "0644"
+            content: |
+              Package: {{ item.split('=')[0] }}
+              Pin: version {{ item.split('=')[1] }}
+              Pin-Priority: {{ 1001 if zabbix_allow_downgrade | bool else 1000 }}
+
+              Package: {{ item.split('=')[0] }}
+              Pin: version *
+              Pin-Priority: -1
+          loop: "{{ zabbix_plugin_package_specs | default([]) }}"
+          tags: [zabbix, pin, plugins]
+
+        - name: Recarregar inventario para validar plugins atualizados
+          ansible.builtin.package_facts:
+            manager: apt
+          tags: [zabbix, plugins, verify]
+
+        - name: Confirmar versao instalada de cada plugin selecionado
+          ansible.builtin.assert:
+            that:
+              - item.split('=')[0] in ansible_facts.packages
+              - ansible_facts.packages[item.split('=')[0]][0].version == item.split('=')[1]
+            fail_msg: "Plugin {{ item.split('=')[0] }} nao ficou na versao selecionada."
+          loop: "{{ zabbix_plugin_package_specs | default([]) }}"
+          tags: [zabbix, plugins, verify]
+
+        - name: Aplicar pin APT para manter versao 8.0.0
+          ansible.builtin.copy:
+            dest: "{{ zabbix_pin_file }}"
+            mode: "0644"
+            content: |
+              Package: zabbix-agent2
+              Pin: version {{ zabbix_agent_package_version }}
+              Pin-Priority: {{ 1001 if zabbix_allow_downgrade | bool else 1000 }}
+
+              Package: zabbix-agent2
+              Pin: version *
+              Pin-Priority: -1
+          tags: [zabbix, pin, install]
+
+        - name: Ler hosts para detectar legado antes do bloco gerenciado
+          ansible.builtin.slurp:
+            src: /etc/hosts
+          register: zabbix_hosts_file
+          when: zabbix_manage_proxy_dns | default(true) | bool
+          tags: [zabbix, dns, configure]
+
+        - name: Limpar aliases legados antes de criar bloco gerenciado
+          ansible.builtin.replace:
+            path: /etc/hosts
+            regexp: '(?m)^(?!\s*#)\S+\s+(?:{{ zabbix_proxies_effective | map(attribute="name") | join("|") }})\s*$\n?'
+            replace: ""
+            backup: true
+          when:
+            - zabbix_manage_proxy_dns | default(true) | bool
+            - "'BEGIN ANSIBLE MANAGED ZABBIX PROXIES' not in (zabbix_hosts_file.content | b64decode)"
+          tags: [zabbix, dns, configure]
+
+        - name: Instalar bloco DNS unico para proxies efetivos
+          ansible.builtin.blockinfile:
+            path: /etc/hosts
+            marker: "# {mark} ANSIBLE MANAGED ZABBIX PROXIES"
+            block: "{{ zabbix_proxies_effective | map(attribute='ip') | zip(zabbix_proxies_effective | map(attribute='name')) | map('join', ' ') | join('\n') }}"
+          when: zabbix_manage_proxy_dns | default(true) | bool
+          tags: [zabbix, dns, configure]
+
+        - name: Resolver proxies e validar endereco esperado
+          ansible.builtin.command:
+            argv: ["getent", "ahostsv4", "{{ item.name }}"]
+          loop: "{{ zabbix_proxies_effective }}"
+          register: zabbix_proxy_resolution
+          changed_when: false
+          tags: [zabbix, dns, verify]
+
+        - name: Exigir que cada proxy resolva para IP configurado
+          ansible.builtin.assert:
+            that:
+              - item.stdout is search('(?m)^' ~ (item.item.ip | regex_escape) ~ '\\s')
+            fail_msg: "Proxy {{ item.item.name }} nao resolveu para IP esperado {{ item.item.ip }}."
+          loop: "{{ zabbix_proxy_resolution.results }}"
+          tags: [zabbix, dns, verify]
+
+        - name: Configurar Server com override host ou grupo
+          ansible.builtin.lineinfile:
+            path: "{{ zabbix_conf }}"
+            regexp: "^#?Server="
+            line: "Server={{ zabbix_server_effective }}"
+            backup: true
+          notify: Reiniciar Zabbix Agent 2
+          tags: [zabbix, configure]
+
+        - name: Preservar ServerActive original salvo override explicito
+          ansible.builtin.lineinfile:
+            path: "{{ zabbix_conf }}"
+            regexp: "^#?ServerActive="
+            line: "ServerActive={{ zabbix_server_active_effective }}"
+            backup: true
+          when: not zabbix_agent_was_installed or zabbix_server_active_override is defined
+          notify: Reiniciar Zabbix Agent 2
+          tags: [zabbix, configure]
+
+        - name: Comentar Hostname padrao Zabbix server em instalacao nova
+          ansible.builtin.lineinfile:
+            path: "{{ zabbix_conf }}"
+            regexp: "^Hostname=Zabbix server$"
+            line: "# Hostname=Zabbix server"
+            backup: false
+          when: not zabbix_agent_was_installed and zabbix_hostname_override is not defined
+          notify: Reiniciar Zabbix Agent 2
+          tags: [zabbix, configure]
+
+        - name: Garantir HostnameItem padrao em instalacao nova
+          ansible.builtin.lineinfile:
+            path: "{{ zabbix_conf }}"
+            regexp: "^#?HostnameItem="
+            line: "HostnameItem=system.hostname"
+            backup: true
+          when: not zabbix_agent_was_installed or zabbix_hostname_override is defined
+          notify: Reiniciar Zabbix Agent 2
+          tags: [zabbix, configure]
+
+        - name: Aplicar Hostname explicito quando autorizado no inventario
+          ansible.builtin.lineinfile:
+            path: "{{ zabbix_conf }}"
+            regexp: '^#?Hostname='
+            line: "Hostname={{ zabbix_hostname_override }}"
+            backup: true
+          when: zabbix_hostname_override is defined
+          notify: Reiniciar Zabbix Agent 2
+          tags: [zabbix, configure]
+
+        - name: Preservar Hostname personalizado, UserParameters, TLS e plugins
+          ansible.builtin.debug:
+            msg: "TLS, UserParameters e plugins nao geridos preservados; overrides explicitos aplicados quando definidos."
+          changed_when: false
+          tags: [zabbix, configure]
+
+        - name: Validar configuracao antes do flush_handlers
+          ansible.builtin.command:
+            argv: ["zabbix_agent2", "-T", "-c", "{{ zabbix_conf }}"]
+          register: zabbix_config_validation
+          failed_when: false
+          changed_when: false
+          tags: [zabbix, verify]
+
+        - name: Restaurar configuracao anterior se validacao falhar
+          ansible.builtin.command:
+            argv: ["cp", "-a", "--", "{{ zabbix_run_backup.path }}/zabbix_agent2.conf", "{{ zabbix_conf }}"]
+          when:
+            - zabbix_config_validation.rc != 0
+            - zabbix_agent_was_installed
+            - zabbix_run_backup.path is defined
+          tags: [zabbix, backup, configure]
+
+        - name: Interromper se configuracao invalida
+          ansible.builtin.assert:
+            that: zabbix_config_validation.rc == 0
+            fail_msg: "Configuracao invalida; copia anterior restaurada quando existente."
+          tags: [zabbix, verify]
+
+        - name: Aplicar handlers antes das verificacoes finais
+          ansible.builtin.meta: flush_handlers
+          tags: [zabbix, verify]
+
+        - name: Restaurar backup desta execucao se reinicio falhar
+          ansible.builtin.command:
+            argv: ["cp", "-a", "--", "{{ zabbix_run_backup.path }}/zabbix_agent2.conf", "{{ zabbix_conf }}"]
+          when:
+            - zabbix_restart_result is defined
+            - zabbix_restart_result is failed
+            - zabbix_run_backup.path is defined
+          tags: [zabbix, backup, configure]
+
+        - name: Tentar restabelecer agente com configuracao anterior
+          ansible.builtin.service:
+            name: zabbix-agent2
+            state: restarted
+          when:
+            - zabbix_restart_result is defined
+            - zabbix_restart_result is failed
+            - zabbix_run_backup.path is defined
+          tags: [zabbix, service, verify]
+
+        - name: Interromper se reinicio original falhou
+          ansible.builtin.assert:
+            that:
+              - zabbix_restart_result is not defined or zabbix_restart_result is not failed
+            fail_msg: Falha no reinicio; rollback da configuracao tentado quando havia backup. Pacotes nao foram revertidos.
+          tags: [zabbix, verify]
+
+        - name: Confirmar servico ativo
+          ansible.builtin.service:
+            name: zabbix-agent2
+            state: started
+            enabled: true
+          tags: [zabbix, service]
+
+        - name: Confirmar versao instalada
+          ansible.builtin.command:
+            argv: ["zabbix_agent2", "-V"]
+          register: zabbix_agent_version_output
+          changed_when: false
+          tags: [zabbix, verify]
+
+        - name: Extrair primeira linha da versao do binario
+          ansible.builtin.set_fact:
+            zabbix_agent_binary_version_line: "{{ zabbix_agent_version_output.stdout_lines | first }}"
+          tags: [zabbix, verify]
+
+        - name: Exigir versao estavel configurada
+          ansible.builtin.assert:
+            that:
+              - zabbix_agent_binary_version_line is search('(?m)^zabbix_agent2 \\(Zabbix\\) 8\\.0\\.0$')
+              - zabbix_agent_binary_version_line is not search('(?i)(alpha|beta|rc)')
+          tags: [zabbix, verify]
+
+  handlers:
+    - name: Reiniciar Zabbix Agent 2
+      ansible.builtin.service:
+        name: zabbix-agent2
+        state: restarted
+        enabled: true
+      when: zabbix_agent_mode == 'apply'
+      register: zabbix_restart_result
+      ignore_errors: true
