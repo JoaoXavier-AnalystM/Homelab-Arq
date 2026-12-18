@@ -38,7 +38,7 @@ def health() -> dict:
 
     return {
         "agent": "CommandN1",
-        "version": "1.5.1",
+        "version": "1.6.0",
         "status": "online",
         "hostname": platform.node(),
         "kernel": platform.release(),
@@ -537,6 +537,207 @@ def ansible_syntax_check(name: str) -> dict:
 
     finally:
         SYNTAX_LOCK.release()
+
+
+
+import hashlib
+import uuid
+import json
+
+from datetime import datetime, timezone
+
+PUBLICATIONS = Path("/opt/commandn1/publications")
+PUBLICATION_LOCK = threading.Lock()
+
+
+def publication_digest(content):
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def publication_timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def publication_data(name):
+
+    content = safe_playbook_read(PLAYBOOKS, name)
+
+    try:
+        production = safe_playbook_read(PRODUCTION, name)
+        production_hash = publication_digest(production)
+    except FileNotFoundError:
+        production = ""
+        production_hash = None
+
+    diff = "".join(difflib.unified_diff(
+        production.splitlines(keepends=True),
+        content.splitlines(keepends=True),
+        fromfile=f"production/{name}",
+        tofile=f"development/{name}"
+    ))
+
+    return {
+        "playbook": name,
+        "sha256": publication_digest(content),
+        "production_sha256": production_hash,
+        "exists_in_production": production_hash is not None,
+        "identical": production_hash == publication_digest(content),
+        "diff": diff[:65536],
+        "diff_truncated": len(diff) > 65536,
+        "content": content
+    }
+
+
+def read_publication_record(directory, request_id):
+
+    if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        raise ValueError("Identificador invalido")
+
+    path = PUBLICATIONS / directory / f"{request_id}.json"
+
+    fd = os.open(
+        path,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    )
+
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("Registro invalido")
+
+        data = file.read(2097153)
+
+    if len(data) > 2097152:
+        raise ValueError("Registro muito grande")
+
+    return json.loads(data)
+
+
+@mcp.tool()
+def publication_preview(name: str) -> dict:
+    """Prepara uma proposta sem publicar ou alterar arquivos."""
+
+    data = publication_data(name)
+    data.pop("content")
+
+    return {
+        **data,
+        "status": "PREVIEW",
+        "approval_required": True,
+        "publication_enabled": False
+    }
+
+
+@mcp.tool()
+def publication_request(
+    name: str,
+    expected_sha256: str,
+    reason: str
+) -> dict:
+    """Registra solicitacao pendente vinculada ao hash revisado."""
+
+    if not reason.strip() or len(reason) > 1000:
+        raise ValueError("Justificativa invalida")
+
+    with PUBLICATION_LOCK:
+
+        data = publication_data(name)
+
+        if data["sha256"] != expected_sha256:
+            raise ValueError("Conteudo alterado apos preview")
+
+        if data["identical"]:
+            return {"status": "NO_CHANGES"}
+
+        pending = PUBLICATIONS / "pending"
+
+        if sum(1 for _ in pending.iterdir()) >= 100:
+            raise ValueError("Limite de solicitacoes atingido")
+
+        request_id = uuid.uuid4().hex
+
+        record = {
+            **data,
+            "request_id": request_id,
+            "created_at": publication_timestamp(),
+            "reason": reason,
+            "status": "PENDING",
+            "approval_required": True,
+            "publication_enabled": False
+        }
+
+        target = pending / f"{request_id}.json"
+
+        with target.open("x", encoding="utf-8") as file:
+            json.dump(record, file, ensure_ascii=False, indent=2)
+
+        return {
+            "request_id": request_id,
+            "playbook": name,
+            "sha256": data["sha256"],
+            "status": "PENDING",
+            "published": False
+        }
+
+
+@mcp.tool()
+def publication_status(request_id: str) -> dict:
+    """Consulta o estado de uma solicitacao."""
+
+    for directory in ("approved", "rejected", "pending"):
+
+        try:
+            record = read_publication_record(directory, request_id)
+        except FileNotFoundError:
+            continue
+
+        return {
+            "request_id": request_id,
+            "playbook": record.get("playbook"),
+            "sha256": record.get("sha256"),
+            "created_at": record.get("created_at"),
+            "status": directory.upper(),
+            "trusted_record": directory != "pending"
+        }
+
+    return {
+        "request_id": request_id,
+        "status": "NOT_FOUND"
+    }
+
+
+@mcp.tool()
+def publication_history(limit: int = 20) -> dict:
+    """Consulta registros oficiais de publicacao."""
+
+    limit = max(1, min(limit, 100))
+    history = PUBLICATIONS / "history"
+    records = []
+
+    for path in sorted(
+        history.glob("*.json"),
+        reverse=True
+    ):
+
+        if not re.fullmatch(r"[a-f0-9]{32}", path.stem):
+            continue
+
+        record = read_publication_record("history", path.stem)
+
+        records.append({
+            "request_id": path.stem,
+            "playbook": record.get("playbook"),
+            "status": record.get("status"),
+            "sha256": record.get("sha256"),
+            "created_at": record.get("created_at")
+        })
+
+        if len(records) >= limit:
+            break
+
+    return {
+        "total_returned": len(records),
+        "records": records
+    }
 
 
 app = mcp.streamable_http_app()
